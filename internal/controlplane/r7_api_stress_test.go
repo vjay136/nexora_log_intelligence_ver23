@@ -94,7 +94,8 @@ func TestR7ThousandClientAcknowledgementProjection(t *testing.T) {
 			status = "failed"
 		}
 		payload, _ := json.Marshal(map[string]any{"node_id": id, "desired_asset_bundle_hash": bundle.BundleHash,
-			"active_asset_bundle_hash": active, "asset_sync_status": status, "asset_drifted": false})
+			"active_asset_bundle_hash": active, "asset_sync_status": status, "asset_drifted": false,
+			"desired_release_hash": bundle.BundleHash, "active_release_hash": active})
 		if _, err := f.server.metadata.Put(ctx, metastore.Document{Collection: "fleet-sync", ID: id, State: "reported", CreatedBy: "load-fixture", Payload: payload}); err != nil {
 			t.Fatal(err)
 		}
@@ -127,6 +128,18 @@ func TestR7ThousandClientAcknowledgementProjection(t *testing.T) {
 		}
 	}
 	verify(count / 3)
+	response, data := f.request(http.MethodGet, "/api/v1/sync/snapshot", nil)
+	var summary struct {
+		Subsystems struct {
+			Release struct {
+				Managed int `json:"managed_nodes"`
+				Drifted int `json:"release_drifted_nodes"`
+			} `json:"release_readiness"`
+		} `json:"subsystems"`
+	}
+	if response.StatusCode != http.StatusOK || json.Unmarshal(data, &summary) != nil || summary.Subsystems.Release.Managed != count || summary.Subsystems.Release.Drifted != count/3 {
+		t.Fatalf("release-readiness snapshot truncated: HTTP %d, summary %+v", response.StatusCode, summary)
+	}
 	payload := json.RawMessage(`{"name":"generation rollover","config":{"keys":["r7_new_key"]},"review_state":"active"}`)
 	if _, err := f.server.metadata.Put(ctx, metastore.Document{Collection: "known-keys", ID: "r7-generation", State: "active", CreatedBy: "load-fixture", Payload: payload}); err != nil {
 		t.Fatal(err)

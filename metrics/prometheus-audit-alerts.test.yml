@@ -1,0 +1,51 @@
+rule_files:
+  - prometheus-audit-alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'nli_controller_audit_disk_pressure{job="nli-controller",instance="one"}'
+        values: '0 1 1 1 2 0'
+      - series: 'up{job="nli-controller",instance="one"}'
+        values: '1x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: NLIAuditDiskWarning
+        exp_alerts:
+          - exp_labels: {job: nli-controller, instance: one, severity: warning}
+            exp_annotations: {summary: "Audit disk space is low on one"}
+      - eval_time: 4m
+        alertname: NLIAuditDiskCritical
+        exp_alerts:
+          - exp_labels: {job: nli-controller, instance: one, severity: critical}
+            exp_annotations: {summary: "Audit disk space is critical on one"}
+      - eval_time: 5m
+        alertname: NLIAuditDiskCritical
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: NLIAuditDiskStatusUnavailable
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="nli-controller",instance="two"}'
+        values: '1x6'
+      - series: 'nli_controller_audit_archive_errors{instance="two"}'
+        values: '1x6'
+      - series: 'nli_controller_audit_chain_verified{instance="two"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NLIAuditDiskStatusUnavailable
+        exp_alerts:
+          - exp_labels: {job: nli-controller, instance: two, severity: warning}
+            exp_annotations: {summary: "The controller at two has stopped reporting audit disk status"}
+      - eval_time: 5m
+        alertname: NLIAuditArchiveError
+        exp_alerts:
+          - exp_labels: {instance: two, severity: critical}
+            exp_annotations: {summary: "Audit archival failed on two"}
+      - eval_time: 5m
+        alertname: NLIAuditChainUnverified
+        exp_alerts:
+          - exp_labels: {instance: two, severity: critical}
+            exp_annotations: {summary: "Audit chain verification needs attention on two"}

@@ -49,7 +49,11 @@ func Extract(s string, ingestTime time.Time) Result {
 	}
 
 	// Nexora's native format stores HHMMSSmmm without a decimal separator.
-	if raw := reSMTPCompact.FindString(s); raw != "" {
+	var compact string
+	if strings.ContainsAny(s, " \t\n\f\r") {
+		compact = reSMTPCompact.FindString(s)
+	}
+	if raw := compact; raw != "" {
 		parts := strings.Fields(raw)
 		if len(parts) == 2 && len(parts[1]) == 14 {
 			normalized := parts[0] + " " + parts[1][:6] + "." + parts[1][6:9] + parts[1][9:]
@@ -95,6 +99,10 @@ func tryEpoch(s string) (time.Time, bool) {
 	}
 	for _, field := range fields[:limit] {
 		field = strings.Trim(field, `[](),;`)
+		// A positive epoch may use a leading plus or decimal point.
+		if field == "" || ((field[0] < '0' || field[0] > '9') && field[0] != '+' && field[0] != '.') {
+			continue
+		}
 		if v, err := strconv.ParseInt(field, 10, 64); err == nil {
 			if v > 1e12 && v < 2e13 {
 				return time.UnixMilli(v), true

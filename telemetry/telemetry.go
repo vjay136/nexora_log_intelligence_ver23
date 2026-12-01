@@ -2,7 +2,6 @@
 package telemetry
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -165,51 +164,64 @@ func (o OrderedFields) MarshalJSON() ([]byte, error) {
 			children[name] = append(children[name], rest)
 		}
 	}
-	fields := make(map[string]json.RawMessage, len(o.Fields))
-	for name, value := range o.Fields {
+	seen := make(map[string]bool, len(o.Fields))
+	output := []byte{'{'}
+	appendField := func(name string, value any) error {
+		if len(output) > 1 {
+			output = append(output, ',')
+		}
+		output = appendJSONString(output, name)
+		output = append(output, ':')
 		if childOrder := children[name]; len(childOrder) > 0 {
 			value = OrderedFields{Fields: value.(map[string]any), Order: childOrder}
 		}
+		if text, ok := value.(string); ok {
+			output = appendJSONString(output, text)
+			return nil
+		}
 		encoded, err := json.Marshal(value)
 		if err != nil {
-			return nil, fmt.Errorf("field %q: %w", name, err)
+			return fmt.Errorf("field %q: %w", name, err)
 		}
-		fields[name] = encoded
-	}
-	return marshalFieldOrder(fields, order)
-}
-
-func marshalFieldOrder(safeFields map[string]json.RawMessage, order []string) ([]byte, error) {
-	if len(order) == 0 {
-		return json.Marshal(safeFields)
-	}
-	var output bytes.Buffer
-	output.WriteByte('{')
-	appendField := func(key string, encoded json.RawMessage) {
-		if output.Len() > 1 {
-			output.WriteByte(',')
-		}
-		name, _ := json.Marshal(key)
-		output.Write(name)
-		output.WriteByte(':')
-		output.Write(encoded)
+		output = append(output, encoded...)
+		return nil
 	}
 	for _, key := range order {
-		if encoded, ok := safeFields[key]; ok {
-			appendField(key, encoded)
-			delete(safeFields, key)
+		if !seen[key] {
+			if err := appendField(key, o.Fields[key]); err != nil {
+				return nil, err
+			}
+			seen[key] = true
 		}
 	}
-	remaining := make([]string, 0, len(safeFields))
-	for key := range safeFields {
-		remaining = append(remaining, key)
+	remaining := make([]string, 0, len(o.Fields)-len(seen))
+	for key := range o.Fields {
+		if !seen[key] {
+			remaining = append(remaining, key)
+		}
 	}
 	sort.Strings(remaining)
 	for _, key := range remaining {
-		appendField(key, safeFields[key])
+		if err := appendField(key, o.Fields[key]); err != nil {
+			return nil, err
+		}
 	}
-	output.WriteByte('}')
-	return output.Bytes(), nil
+	return append(output, '}'), nil
+}
+
+// Plain printable ASCII needs no escaping. Delegate every other string to
+// encoding/json to preserve invalid UTF-8 handling and HTML escaping.
+func appendJSONString(dst []byte, text string) []byte {
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			encoded, _ := json.Marshal(text)
+			return append(dst, encoded...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, text...)
+	return append(dst, '"')
 }
 
 func validateEventValue(value interface{}) error {

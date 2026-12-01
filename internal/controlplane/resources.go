@@ -1578,7 +1578,7 @@ func (s *Server) createRolloutProposal(w http.ResponseWriter, r *http.Request, p
 		var action protocol.ManagedInputFileRequest
 		targets := interfaceStrings(proposal["target_nodes"])
 		if json.Unmarshal(mustJSON(proposal["payload"]), &action) != nil || len(targets) == 0 || len(targets) > maxInputPathRolloutTargets {
-			jsonError(w, "managed file operation requires an action and 1Ã¢â‚¬â€œ4096 explicit target clients", http.StatusBadRequest)
+			jsonError(w, "managed file operation requires an action and 1ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“4096 explicit target clients", http.StatusBadRequest)
 			return
 		}
 		if err := action.Validate(); err != nil {
@@ -1846,15 +1846,29 @@ func (s *Server) cancelRollout(w http.ResponseWriter, r *http.Request, id string
 	jsonOK(w, documentView(saved))
 }
 
-func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) {
+func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) error {
 	s.fleetSyncMu.Lock()
 	defer s.fleetSyncMu.Unlock()
 	id := safeID(request.NodeID)
 	doc, err := s.metadata.Get(context.Background(), "fleet-sync", id, 0)
 	state := map[string]any{"node_id": request.NodeID}
 	creator := "node:" + request.NodeID
+	var previous []byte
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err == nil {
-		_ = json.Unmarshal(doc.Payload, &state)
+		decoder := json.NewDecoder(bytes.NewReader(doc.Payload))
+		decoder.UseNumber()
+		if err := decoder.Decode(&state); err != nil {
+			return err
+		}
+		if state == nil {
+			return errors.New("fleet sync record missing state")
+		}
+		if doc.State == "reported" && !doc.Deleted {
+			previous, _ = json.Marshal(state)
+		}
 		creator = doc.CreatedBy
 	}
 	state["active_config_hash"] = request.ConfigHash
@@ -1871,7 +1885,7 @@ func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) {
 	if validRuntimeInventory(request.RuntimeInventory) {
 		state["runtime_inventory"] = request.RuntimeInventory
 	}
-	state["last_seen"] = time.Now().UTC()
+
 	desired, _ := state["desired_config_hash"].(string)
 	state["drifted"] = desired != "" && desired != request.ConfigHash
 	desiredAssetHash, _ := state["desired_asset_bundle_hash"].(string)
@@ -1884,8 +1898,9 @@ func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) {
 			state["asset_sync_status"] = "drifted"
 		}
 	}
+	current, bundleErr := s.heartbeatParserBundle(context.Background())
 	if request.RuntimeInventory != nil {
-		if current, err := s.buildActiveParserBundle(context.Background()); err == nil && request.ActiveAssetBundleHash == current.BundleHash {
+		if bundleErr == nil && request.ActiveAssetBundleHash == current.BundleHash {
 			switch {
 			case !runtimeInventoryMatchesBundle(request.RuntimeInventory, current):
 				state["asset_sync_status"] = "drifted"
@@ -1900,7 +1915,7 @@ func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) {
 			}
 		}
 	}
-	if current, err := s.buildActiveParserBundle(context.Background()); err == nil {
+	if bundleErr == nil {
 		if node, _ := s.fleet.Get(request.NodeID); !parserClientSupportsLogPolicies(node, current) {
 			state["asset_sync_status"] = "upgrade_required"
 			state["asset_drifted"] = true
@@ -1911,8 +1926,37 @@ func (s *Server) updateSyncFromHeartbeat(request protocol.HeartbeatRequest) {
 			state["asset_sync_error"] = "Policy bundle acknowledgement requires runtime file inventory from the R9 client."
 		}
 	}
-	payload, _ := json.Marshal(state)
-	_, _ = s.metadata.Put(context.Background(), metastore.Document{Collection: "fleet-sync", ID: id, State: "reported", Payload: payload, CreatedBy: creator})
+	payload, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if len(previous) > 0 {
+		// Previously stored nested objects decode into maps. Normalize struct field
+		// order on a byte mismatch so unchanged input/runtime inventories also deduplicate.
+		if bytes.Equal(previous, payload) {
+			return nil
+		}
+		var normalized map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.UseNumber()
+		if err = decoder.Decode(&normalized); err != nil {
+			return err
+		}
+		sorted, err := json.Marshal(normalized)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(previous, sorted) {
+			return nil
+		}
+	}
+	state["last_seen"] = time.Now().UTC()
+	payload, err = json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	_, err = s.metadata.Put(context.Background(), metastore.Document{Collection: "fleet-sync", ID: id, State: "reported", Payload: payload, CreatedBy: creator})
+	return err
 }
 func (s *Server) handleNodeState(w http.ResponseWriter, r *http.Request) {
 	s.fleetSyncMu.Lock()
@@ -1977,6 +2021,9 @@ func (s *Server) handleFleetSync(w http.ResponseWriter, r *http.Request) {
 		state, _ := byID[safeID(node.ID)].(map[string]any)
 		if state == nil {
 			state = map[string]any{"node_id": node.ID, "active_config_hash": node.ConfigHash, "drifted": false, "status": "unmanaged"}
+		}
+		if !node.LastSeen.IsZero() {
+			state["last_seen"] = node.LastSeen
 		}
 		for key, value := range inputStates[node.ID] {
 			state[key] = value
@@ -2046,7 +2093,11 @@ func (s *Server) handleFleetResource(w http.ResponseWriter, r *http.Request) {
 	}
 	syncDoc, _ := s.metadata.Get(r.Context(), "fleet-sync", safeID(nodeID), 0)
 	decorated := s.enrichClientDirectoryNodes(r.Context(), []*fleet.Node{node})
-	jsonOK(w, map[string]any{"node": decorated[0], "sync": documentView(syncDoc)})
+	view := documentView(syncDoc)
+	// Keep the hashed revision payload intact. LastSeen belongs to the node's
+	// durable heartbeat registry and advances even when the revision is unchanged.
+	view["last_seen"] = nullableTime(node.LastSeen)
+	jsonOK(w, map[string]any{"node": decorated[0], "sync": view})
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -2200,7 +2251,8 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		storageError = err.Error()
 	}
 	auditStatus := "ok"
-	if err := s.audit.Verify(); err != nil {
+	archive := s.audit.Status()
+	if archive.VerificationError != "" {
 		auditStatus = "tampered"
 	}
 	artifactStorageMode, artifactStorageReady := "local", true
@@ -2216,7 +2268,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&memory)
 	hostname, _ := os.Hostname()
 	health := "ok"
-	if storageStatus != "ok" || auditStatus != "ok" || quarantineStoreStatus != "ok" {
+	if archive.Status == "degraded" || storageStatus != "ok" || auditStatus != "ok" || quarantineStoreStatus != "ok" {
 		health = "degraded"
 	}
 	startedAt := s.startedAt
@@ -2238,7 +2290,7 @@ func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 		metric := node.Metrics
 		clientMetrics = append(clientMetrics, map[string]any{"node_id": node.ID, "hostname": node.Hostname, "updated_at": metric.UpdatedAt, "cpu_percent": metric.CPUPercent, "memory_bytes": metric.MemoryBytes, "memory_percent": metric.MemoryPercent, "load_1m": metric.Load1, "load_5m": metric.Load5, "load_15m": metric.Load15})
 	}
-	jsonOK(w, map[string]any{"version": engine.Version, "health": health, "infrastructure": infrastructure, "client_metrics": clientMetrics, "storage": map[string]any{"mode": s.metadata.Mode(), "status": storageStatus, "error": storageError, "diagnostic": storageDiagnostic(storageError), "warning": s.storageWarning, "credentials_exposed": false}, "artifact_storage": map[string]any{"mode": artifactStorageMode, "ready": artifactStorageReady, "buckets": []string{"nli-assurance-fixtures", "nli-rollout-artifacts", "nli-geoip-databases"}, "private": true}, "retention": map[string]any{"normal_raw": false, "normal_json": false, "assurance_enabled": s.assurance.enabled, "assurance_max": s.assurance.max, "assurance_ttl_hours": int(s.assurance.ttl.Hours()), "quarantine_metadata_mode": "local", "quarantine_metadata_status": quarantineStoreStatus, "quarantine_raw_enabled": s.quarantine != nil && s.quarantine.enabled, "quarantine_raw_max_records": s.cfg.QuarantineRawRetentionMaxRecords, "quarantine_raw_ttl_hours": s.cfg.QuarantineRawRetentionHours, "encrypted": s.assurance.enabled || (s.quarantine != nil && s.quarantine.enabled)}, "security": map[string]any{"roles": auth.Roles(), "audit_chain": auditStatus, "artifact_signing_keys": len(s.artifactKeys), "csrf": true, "strict_content_types": true}, "fleet": s.fleet.Stats()})
+	jsonOK(w, map[string]any{"version": engine.Version, "audit_archive": archive, "health": health, "infrastructure": infrastructure, "client_metrics": clientMetrics, "storage": map[string]any{"mode": s.metadata.Mode(), "status": storageStatus, "error": storageError, "diagnostic": storageDiagnostic(storageError), "warning": s.storageWarning, "credentials_exposed": false}, "artifact_storage": map[string]any{"mode": artifactStorageMode, "ready": artifactStorageReady, "buckets": []string{"nli-assurance-fixtures", "nli-rollout-artifacts", "nli-geoip-databases"}, "private": true}, "retention": map[string]any{"normal_raw": false, "normal_json": false, "assurance_enabled": s.assurance.enabled, "assurance_max": s.assurance.max, "assurance_ttl_hours": int(s.assurance.ttl.Hours()), "quarantine_metadata_mode": "local", "quarantine_metadata_status": quarantineStoreStatus, "quarantine_raw_enabled": s.quarantine != nil && s.quarantine.enabled, "quarantine_raw_max_records": s.cfg.QuarantineRawRetentionMaxRecords, "quarantine_raw_ttl_hours": s.cfg.QuarantineRawRetentionHours, "encrypted": s.assurance.enabled || (s.quarantine != nil && s.quarantine.enabled)}, "security": map[string]any{"roles": auth.Roles(), "audit_chain": auditStatus, "artifact_signing_keys": len(s.artifactKeys), "csrf": true, "strict_content_types": true}, "fleet": s.fleet.Stats()})
 }
 
 func (s *Server) edgeInfrastructure() map[string]any {

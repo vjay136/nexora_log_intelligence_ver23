@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -87,6 +88,12 @@ type Fleet struct {
 	mu    sync.RWMutex
 	nodes map[string]*Node
 	path  string
+
+	// Separate from mu so arriving reports can queue during disk I/O.
+	heartbeatMu         sync.Mutex
+	pending             []*heartbeatWrite
+	flushing            bool
+	nextHeartbeatCommit time.Time // accessed only by the active flush worker
 }
 
 // New creates a Fleet, loading persisted state from path.
@@ -115,7 +122,7 @@ func (f *Fleet) save() error {
 	for _, n := range f.nodes {
 		nodes = append(nodes, n)
 	}
-	data, err := json.MarshalIndent(nodes, "", "  ")
+	data, err := json.Marshal(nodes)
 	if err != nil {
 		return err
 	}
@@ -321,6 +328,12 @@ func (f *Fleet) UpdateHeartbeat(nodeID, version, configHash, health string, issu
 	if !ok {
 		return fmt.Errorf("node not found: %s", nodeID)
 	}
+	applyHeartbeat(node, version, configHash, health, issues, parsers, metrics)
+	f.save()
+	return nil
+}
+
+func applyHeartbeat(node *Node, version, configHash, health string, issues []string, parsers []ParserStatus, metrics *NodeMetrics) {
 	node.LastSeen = time.Now().UTC()
 	node.Version = version
 	node.ConfigHash = configHash
@@ -340,8 +353,6 @@ func (f *Fleet) UpdateHeartbeat(nodeID, version, configHash, health string, issu
 			node.Status = StatusDegraded
 		}
 	}
-	f.save()
-	return nil
 }
 
 func cloneTags(tags map[string]string) map[string]string {
@@ -384,14 +395,7 @@ func (f *Fleet) UpdateFeatureCapabilities(id, release string, capabilities []str
 	if err := ValidateFeatureCapabilities(release, capabilities); err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	values := make([]string, 0, len(capabilities))
-	for _, capability := range capabilities {
-		if !seen[capability] {
-			seen[capability] = true
-			values = append(values, capability)
-		}
-	}
+	values := uniqueCapabilities(capabilities)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	node, ok := f.nodes[id]
@@ -407,4 +411,120 @@ func (f *Fleet) UpdateFeatureCapabilities(id, release string, capabilities []str
 		return err
 	}
 	return nil
+}
+
+func uniqueCapabilities(capabilities []string) []string {
+	seen := map[string]bool{}
+	values := make([]string, 0, len(capabilities))
+	for _, capability := range capabilities {
+		if !seen[capability] {
+			seen[capability] = true
+			values = append(values, capability)
+		}
+	}
+	return values
+}
+
+var ErrUnknownNode = errors.New("node not found")
+
+// HeartbeatReport holds runtime and capability state from the same request.
+type HeartbeatReport struct {
+	NodeID, Version, ConfigHash, Health, ReleaseID string
+	Issues, FeatureCapabilities                    []string
+	Parsers                                        []ParserStatus
+	Metrics                                        *NodeMetrics
+}
+
+type heartbeatWrite struct {
+	report HeartbeatReport
+	done   chan error
+}
+
+const maxQueuedHeartbeats = 1024
+
+var ErrHeartbeatQueueFull = errors.New("heartbeat queue full")
+
+// RecordHeartbeat commits the report before acknowledging it. Large fleets
+// coalesce reports between consecutive snapshots to bound steady write load.
+func (f *Fleet) RecordHeartbeat(report HeartbeatReport) error {
+	if err := ValidateFeatureCapabilities(report.ReleaseID, report.FeatureCapabilities); err != nil {
+		return err
+	}
+	report.FeatureCapabilities = uniqueCapabilities(report.FeatureCapabilities)
+	write := &heartbeatWrite{report: report, done: make(chan error, 1)}
+	f.heartbeatMu.Lock()
+	if len(f.pending) >= maxQueuedHeartbeats {
+		f.heartbeatMu.Unlock()
+		return ErrHeartbeatQueueFull
+	}
+	f.pending = append(f.pending, write)
+	if !f.flushing {
+		f.flushing = true
+		go f.flushHeartbeats()
+	}
+	f.heartbeatMu.Unlock()
+	return <-write.done
+}
+
+func (f *Fleet) flushHeartbeats() {
+	for {
+		f.heartbeatMu.Lock()
+		if len(f.pending) == 0 {
+			f.flushing = false
+			f.heartbeatMu.Unlock()
+			return
+		}
+		if delay := time.Until(f.nextHeartbeatCommit); delay > 0 {
+			f.heartbeatMu.Unlock()
+			time.Sleep(delay)
+			continue
+		}
+		batch := f.pending
+		f.pending = nil
+		f.heartbeatMu.Unlock()
+		f.commitHeartbeats(batch)
+	}
+}
+
+func (f *Fleet) commitHeartbeats(batch []*heartbeatWrite) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	originals := make(map[string]*Node)
+	accepted := batch[:0]
+	for _, write := range batch {
+		r := write.report
+		node := f.nodes[r.NodeID]
+		if node == nil {
+			write.done <- fmt.Errorf("%w: %s", ErrUnknownNode, r.NodeID)
+			continue
+		}
+		if _, copied := originals[r.NodeID]; !copied {
+			originals[r.NodeID] = node
+			next := *node
+			node = &next
+			f.nodes[r.NodeID] = node
+		}
+		applyHeartbeat(node, r.Version, r.ConfigHash, r.Health, r.Issues, r.Parsers, r.Metrics)
+		node.ReleaseID = r.ReleaseID
+		node.FeatureCapabilities = r.FeatureCapabilities
+		accepted = append(accepted, write)
+	}
+	if len(accepted) == 0 {
+		return
+	}
+	// At four snapshots per second a 1,200-node fleet reporting every
+	// 15 seconds shares about twenty updates per write. Small installations
+	// and the first update after an idle interval incur no batching delay.
+	if len(f.nodes) >= 128 {
+		f.nextHeartbeatCommit = time.Now().Add(250 * time.Millisecond)
+	}
+	err := f.save()
+	if err != nil {
+		for id, original := range originals {
+			f.nodes[id] = original
+		}
+	}
+	for _, write := range accepted {
+		write.done <- err
+	}
 }

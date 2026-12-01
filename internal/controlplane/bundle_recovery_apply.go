@@ -70,8 +70,13 @@ type bundleRecoveryGate struct {
 	mu              sync.RWMutex
 	blocked         bool
 	previous        *parserAssetBundle
-	captureMu       sync.Mutex
-	automaticBackup atomic.Pointer[automaticBundleBackupStatus]
+	assetGeneration atomic.Uint64
+	// Only the serialized heartbeat inspection path reads this cached view.
+	heartbeatBundle     parserAssetBundle
+	heartbeatGeneration uint64
+	heartbeatExpires    time.Time
+	captureMu           sync.Mutex
+	automaticBackup     atomic.Pointer[automaticBundleBackupStatus]
 }
 
 type bundleRecoveryBypass struct{}
@@ -121,7 +126,11 @@ func (s *bundleRecoveryStore) Put(ctx context.Context, doc metastore.Document) (
 		return metastore.Document{}, err
 	}
 	defer done()
-	return s.Store.Put(ctx, doc)
+	saved, err := s.Store.Put(ctx, doc)
+	if err == nil && isParserAssetCollection(doc.Collection) {
+		s.gate.assetGeneration.Add(1)
+	}
+	return saved, err
 }
 
 func (s *bundleRecoveryStore) Delete(ctx context.Context, collection, id string, purge bool, actor string) error {
@@ -130,7 +139,11 @@ func (s *bundleRecoveryStore) Delete(ctx context.Context, collection, id string,
 		return err
 	}
 	defer done()
-	return s.Store.Delete(ctx, collection, id, purge, actor)
+	err = s.Store.Delete(ctx, collection, id, purge, actor)
+	if err == nil && isParserAssetCollection(collection) {
+		s.gate.assetGeneration.Add(1)
+	}
+	return err
 }
 
 func (s *Server) buildActiveParserBundle(ctx context.Context) (parserAssetBundle, error) {
@@ -147,6 +160,36 @@ func (s *Server) buildActiveParserBundle(ctx context.Context) (parserAssetBundle
 		return *gate.previous, nil
 	}
 	return s.buildPublishedParserBundle(bundleRecoveryRawContext(ctx))
+}
+
+// heartbeatParserBundle is called under fleetSyncMu. Reuse the same immutable
+// bundle for concurrent fleet reports. Publication invalidates the view before
+// its write returns, and a short expiry also picks up external metadata changes.
+// Publication, approval and restore operations always build their own view.
+func (s *Server) heartbeatParserBundle(ctx context.Context) (parserAssetBundle, error) {
+	gate := s.bundleRecovery
+	if gate == nil {
+		return s.buildActiveParserBundle(ctx)
+	}
+	gate.mu.RLock()
+	defer gate.mu.RUnlock()
+	if gate.blocked {
+		if gate.previous == nil {
+			return parserAssetBundle{}, errBundleRecoveryUnavailable
+		}
+		return *gate.previous, nil
+	}
+	generation := gate.assetGeneration.Load()
+	if generation == gate.heartbeatGeneration && time.Now().Before(gate.heartbeatExpires) {
+		return gate.heartbeatBundle, nil
+	}
+	bundle, err := s.buildPublishedParserBundle(bundleRecoveryRawContext(ctx))
+	if err == nil {
+		gate.heartbeatBundle = bundle
+		gate.heartbeatGeneration = generation
+		gate.heartbeatExpires = time.Now().Add(time.Second)
+	}
+	return bundle, err
 }
 
 // Guard readers that assemble their own runtime view from multiple catalog

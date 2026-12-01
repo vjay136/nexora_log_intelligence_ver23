@@ -1,11 +1,41 @@
 package typeinfer_test
 
 import (
+	"math"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"nexora.local/nli-v20/internal/typeinfer"
 )
+
+func FuzzCoerceMatchesInferredType(f *testing.F) {
+	for _, s := range []string{"", "yeſ", "NaN", "-Inf", "+Infinity", ".5", "1.", "1_000.0", "0x1p8", "9223372036854775808", "2026-12-01", "a@b.test"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		var expected any = s
+		switch typeinfer.Infer(s) {
+		case "boolean":
+			lower := strings.ToLower(s)
+			expected = lower == "true" || lower == "yes" || lower == "on"
+		case "integer":
+			expected, _ = strconv.ParseInt(s, 10, 64)
+		case "float":
+			expected, _ = strconv.ParseFloat(s, 64)
+		}
+		actual := typeinfer.Coerce(s)
+		if value, ok := actual.(float64); ok && math.IsNaN(value) {
+			if want, ok := expected.(float64); ok && math.IsNaN(want) {
+				return
+			}
+		}
+		if actual != expected {
+			t.Fatalf("Coerce(%q) = %#v, expected %#v", s, actual, expected)
+		}
+	})
+}
 
 func TestInferRepresentativeValues(t *testing.T) {
 	tests := map[string]string{

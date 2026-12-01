@@ -1,11 +1,24 @@
 package masker_test
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
 	"nexora.local/nli-v20/internal/masker"
 )
+
+func FuzzSecretKeyClassification(f *testing.F) {
+	original := regexp.MustCompile(`(?i)password|secret|token|api_?key|credential|passwd|auth`)
+	for _, key := range []string{"", "hostname", "APi_kEy", "beforeTOKENafter", "paſſwd", "APIKEY", "oauth", "myPassword", "sEcReT", "credential", "api__key"} {
+		f.Add(key)
+	}
+	f.Fuzz(func(t *testing.T, key string) {
+		if masker.MaskSecretKey(key) != original.MatchString(key) {
+			t.Fatalf("redaction classification changed for %q", key)
+		}
+	})
+}
 
 func TestMaskIPv4(t *testing.T) {
 	m := masker.New(nil)

@@ -123,6 +123,10 @@ func finalize(doc Document, previous *Document) Document {
 type localStore struct {
 	root string
 	mu   sync.RWMutex
+	// The local store is a single-writer revision store. Keep the last known
+	// filename for active fleet rows. Immutable revision contents stay on disk.
+	fleetHeads   map[string]string
+	fleetDirTime time.Time
 }
 
 func newLocal(root string) (*localStore, error) {
@@ -165,6 +169,10 @@ func (s *localStore) Put(ctx context.Context, doc Document) (Document, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dir, _ := s.collectionDir(doc.Collection)
+	if doc.Collection == "fleet-sync" && !s.fleetIndexCurrent(dir) {
+		s.fleetHeads = make(map[string]string)
+	}
 	previous, err := s.latestLocked(doc.Collection, doc.ID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Document{}, err
@@ -173,7 +181,6 @@ func (s *localStore) Put(ctx context.Context, doc Document) (Document, error) {
 		previous = nil
 	}
 	doc = finalize(doc, previous)
-	dir, _ := s.collectionDir(doc.Collection)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return Document{}, err
 	}
@@ -190,7 +197,26 @@ func (s *localStore) Put(ctx context.Context, doc Document) (Document, error) {
 		_ = os.Remove(tmp)
 		return Document{}, err
 	}
+	if doc.Collection == "fleet-sync" {
+		if st, err := os.Stat(dir); err == nil {
+			s.fleetDirTime = st.ModTime()
+			// Bound the hint cache independently of historical clients. A miss
+			// uses normal disk discovery, including after restart and restore.
+			if len(s.fleetHeads) >= 50000 {
+				clear(s.fleetHeads)
+			}
+			s.fleetHeads[doc.ID] = path
+		}
+	}
 	return doc, nil
+}
+
+func (s *localStore) fleetIndexCurrent(dir string) bool {
+	if s.fleetHeads == nil {
+		return false
+	}
+	st, err := os.Stat(dir)
+	return err == nil && st.ModTime().Equal(s.fleetDirTime)
 }
 
 func (s *localStore) latestLocked(collection, id string) (*Document, error) {
@@ -198,12 +224,19 @@ func (s *localStore) latestLocked(collection, id string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	matches, err := filepath.Glob(filepath.Join(dir, id+"--*.json"))
-	if err != nil || len(matches) == 0 {
-		return nil, os.ErrNotExist
+	var path string
+	if collection == "fleet-sync" && s.fleetIndexCurrent(dir) {
+		path = s.fleetHeads[id]
 	}
-	sort.Strings(matches)
-	data, err := os.ReadFile(matches[len(matches)-1])
+	if path == "" {
+		matches, err := filepath.Glob(filepath.Join(dir, id+"--*.json"))
+		if err != nil || len(matches) == 0 {
+			return nil, os.ErrNotExist
+		}
+		sort.Strings(matches)
+		path = matches[len(matches)-1]
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +339,9 @@ func (s *localStore) Delete(ctx context.Context, collection, id string, purge bo
 	if purge {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if collection == "fleet-sync" {
+			s.fleetHeads = nil
+		}
 		dir, _ := s.collectionDir(collection)
 		matches, _ := filepath.Glob(filepath.Join(dir, id+"--*.json"))
 		for _, path := range matches {

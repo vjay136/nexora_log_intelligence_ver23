@@ -1,3 +1,7 @@
+# NLI Ver23 R12 — v23.0.0-12
+
+R12 improves durable client processing, controller heartbeat persistence and monitoring for large source inventories. See the [R12 release notes](docs/V23_R12_RELEASE_NOTES.md) for measured rates and qualification limits.
+
 # NLI Ver23 R11 — v23.0.0-11
 
 Fixes enforcing-host terminal startup, adds an explicit contained-runtime preflight, bounds inventory and browser terminal work, clarifies Webapp password confirmation, and avoids unnecessary service restarts. See [R11 release notes](docs/V23_R11_RELEASE_NOTES.md).

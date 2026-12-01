@@ -275,7 +275,36 @@ func (w *destinationWorker) deliveryResult(err error) error {
 
 func (w *destinationWorker) run() {
 	var failures []error
+	file, local := w.writer.(*FileWriter)
+	var group []outputRequest
+	size := 0
+	flushGroup := func() {
+		if len(group) == 0 {
+			return
+		}
+		if err := file.writeIdentifiedGroup(group); err != nil {
+			failures = append(failures, err)
+		}
+		clear(group)
+		group = group[:0]
+		size = 0
+	}
 	for request := range w.queue {
+		if local && request.id != "" && request.barrier == nil {
+			next := len(request.envelope) + 1
+			if size+next > maxDeliveryGroupBytes {
+				flushGroup()
+			}
+			group = append(group, request)
+			size += next
+			// Drain an existing backlog, but never wait for another row to
+			// deliver a sparse stream or delay an approaching barrier.
+			if len(group) >= maxDeliveryGroupRows || len(w.queue) == 0 {
+				flushGroup()
+			}
+			continue
+		}
+		flushGroup()
 		if request.barrier != nil {
 			if request.source != "" {
 				var err error
@@ -310,6 +339,7 @@ func (w *destinationWorker) run() {
 		}
 		failures = append(failures, w.deliveryResult(err))
 	}
+	flushGroup()
 	w.done <- errors.Join(errors.Join(failures...), w.deliveryResult(w.writer.Close()))
 }
 

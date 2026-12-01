@@ -30,7 +30,7 @@ const Version = "23.0.0"
 
 // ReleaseID identifies the exact qualified application release independently
 // of a parser definition's own semantic version or metadata revision.
-const ReleaseID = "v23.0.0-11"
+const ReleaseID = "v23.0.0-12"
 
 // MaxLine is the maximum line size processed (1 MiB).
 const MaxLine = 1024 * 1024
@@ -625,7 +625,12 @@ func FormatFingerprint(line, format string) (string, []string) {
 	if strings.Contains(line, `"`) {
 		profile = append(profile, "has_quoted_fields")
 	}
-	keys := fingerprintKeyRE.FindAllStringSubmatch(line, 17)
+	var keys [][]string
+	// The key pattern requires a line boundary or ASCII whitespace. A compact
+	// object or array begins with punctuation, so only whitespace can start it.
+	if len(line) > 0 && ((line[0] != '{' && line[0] != '[') || strings.ContainsAny(line, " \t\n\f\r")) {
+		keys = fingerprintKeyRE.FindAllStringSubmatch(line, 17)
+	}
 	if len(keys) > 0 {
 		profile = append(profile, "key_value_fields")
 		for index, match := range keys {
@@ -636,6 +641,43 @@ func FormatFingerprint(line, format string) (string, []string) {
 			profile = append(profile, "field:"+strings.ToLower(match[1]))
 		}
 	}
+	shape, ok := compactStringJSONShape(line)
+	if !ok {
+		shape = fingerprintShape(line)
+	}
+	shape = format + "\x00" + strings.Join(profile, "\x00") + "\x00" + shape
+	digest := sha256.Sum256([]byte(shape))
+	return fmt.Sprintf("%x", digest[:12]), profile
+}
+
+// For compact objects and arrays of unescaped strings, the first four regex
+// substitutions affect only quoted contents. The quote and word passes then
+// replace each entire string with the same marker regardless of its contents.
+func compactStringJSONShape(line string) (string, bool) {
+	if len(line) == 0 || (line[0] != '{' && line[0] != '[') || strings.ContainsRune(line, '\\') {
+		return "", false
+	}
+	var shape strings.Builder
+	for pos := 0; pos < len(line); {
+		switch line[pos] {
+		case '{', '}', '[', ']', ':', ',':
+			shape.WriteByte(line[pos])
+			pos++
+		case '"':
+			end := strings.IndexByte(line[pos+1:], '"')
+			if end < 0 {
+				return "", false
+			}
+			shape.WriteString("<<word>>")
+			pos += end + 2
+		default:
+			return "", false
+		}
+	}
+	return shape.String(), true
+}
+
+func fingerprintShape(line string) string {
 	shape := strings.ToLower(line)
 	shape = fingerprintUUIDRE.ReplaceAllString(shape, "<uuid>")
 	shape = fingerprintIPRE.ReplaceAllString(shape, "<ip>")
@@ -643,10 +685,7 @@ func FormatFingerprint(line, format string) (string, []string) {
 	shape = fingerprintNumberRE.ReplaceAllString(shape, "<n>")
 	shape = fingerprintQuotedRE.ReplaceAllString(shape, "<quoted>")
 	shape = fingerprintWordRE.ReplaceAllString(shape, "<word>")
-	shape = fingerprintSpaceRE.ReplaceAllString(strings.TrimSpace(shape), " ")
-	shape = format + "\x00" + strings.Join(profile, "\x00") + "\x00" + shape
-	digest := sha256.Sum256([]byte(shape))
-	return fmt.Sprintf("%x", digest[:12]), profile
+	return fingerprintSpaceRE.ReplaceAllString(strings.TrimSpace(shape), " ")
 }
 
 func rankEvidence(candidates []CandidateEvidence) []CandidateEvidence {
@@ -833,9 +872,12 @@ func parseJSON(text string, e *Envelope) {
 	e.NLI.Parser = "generic.json"
 	e.NLI.Confidence = 0.99
 	e.Meta.Matches = 1
-	for k, v := range values {
-		e.Data[k] = v
-		e.Meta.Extracted++
+	e.Data = values
+	e.Meta.Extracted = len(values)
+	if len(values) > 0 && e.Meta.FieldEvidence == nil {
+		e.Meta.FieldEvidence = make([]map[string]any, 0, len(values))
+	}
+	for k := range values {
 		span := spans[k]
 		e.Meta.FieldEvidence = append(e.Meta.FieldEvidence, map[string]any{"field": k, "source_backed": true, "start": span.Start, "end": span.End})
 	}

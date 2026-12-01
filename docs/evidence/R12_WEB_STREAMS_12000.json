@@ -1,0 +1,48 @@
+{
+  "browser": "Playwright Chromium 1.64.1 on Linux Docker",
+  "limits": {
+    "vcpus": 2,
+    "memory_gib": 2
+  },
+  "http": "Synthetic complete canonical fleet snapshot",
+  "stream": "Synthetic canonical SSE delta applied to the production Webapp",
+  "scope": "12,000 source paths across 1,200 clients. No physical RPMs enrolled by this browser fixture. Times are single-run browser automation elapsed times, not production latency percentiles.",
+  "measurements": {
+    "sourceCount": 12000,
+    "clients": 1200,
+    "pageSize": 50,
+    "openMS": 2143,
+    "searchMS": 135,
+    "deltaMS": 129
+  },
+  "correctness": {
+    "max_displayed_rows": 50,
+    "path_filter_matches": 1200,
+    "focus_retained_after_delta": true,
+    "exact_read_and_processed": "9007199254740993",
+    "zero_results_checked": true,
+    "client_count": 1200,
+    "last_client_reachable": true
+  },
+  "targeted_tests": {
+    "startTime": "2026-12-01T19:38:02.56Z",
+    "duration": 54832.623,
+    "expected": 5,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  },
+  "shared_controller_postchange_check": {
+    "browser_routes": 58,
+    "visible_inner_tabs": 58,
+    "controller_and_grafana_healthy": true,
+    "tests": {
+      "startTime": "2026-12-01T19:38:56.781Z",
+      "duration": 38130.982,
+      "expected": 2,
+      "skipped": 0,
+      "unexpected": 0,
+      "flaky": 0
+    }
+  }
+}

@@ -625,3 +625,12 @@ The installer checks for an already-installed opposite NLI role. If its release 
 ## Ver23 R10 optional node terminal
 
 The existing installer modes 1–10 are unchanged. After installing matching R10 RPMs, explicitly run `/usr/sbin/nli-node-terminal-setup --enable --role controller` or `--role client` only on hosts intended for terminal access. This optional step is not an installer mode. Use `--disable` to stop access, or explicit `--disable --purge` to remove its optional host setup. See WEBAPP_OPERATOR_AND_PARSER_GUIDE.md for host permissions, reauthentication, demo commands and disconnect behavior. Both RPMs ship the same root-owned broker binary/unit/helper; installation alone does not enable access.
+### Controller audit archives (R12)
+
+The controller rotates the active audit file at 8 MiB by default. The optional controller setting `audit_segment_bytes` sets the rotation size in bytes. Sealed segments live under `audit.jsonl.archive/` beside `audit.jsonl` in the controller state directory. Sequence numbers continue across segment boundaries. When archival succeeds, the controller verifies the decompressed bytes before removing the sealed, uncompressed copy.
+
+In **System Health & Storage → Audit storage**, inspect disk pressure, available space, pending and archived segments, verification time and any error. Warning means available space is at or below 10% or below 512 MiB. Critical means at or below 5% or below 128 MiB. For external notifications, see the Prometheus audit alert rules shipped with the release.
+
+Back up the active file, the entire archive directory, the rotation checkpoint (`audit.jsonl.checkpoint`), and the existing audit key using the site's protected backup system. Take a consistent filesystem snapshot or stop the controller for a file-level copy. Restore the set to an isolated controller with the same verification key, check the audit-chain verification result and the expected last event, then confirm the next signed event advances the sequence. Do not delete old segments to clear a disk alert. Compression retains the chain on the same volume; a separate backup is needed for recovery after volume loss.
+
+Take a consistent pre-upgrade backup before an RPM downgrade. Earlier releases read a single audit file and cannot use a rotated R12 history directly. Preserve a separate verified copy of the complete R12 history for the period after upgrade.

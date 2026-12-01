@@ -91,16 +91,18 @@ func Detect(line string) string {
 	return FormatPlain
 }
 
+var logfmtKey = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_.\\-]*=")
+var pairKey = regexp.MustCompile("[A-Za-z_][A-Za-z0-9_.\\-]*\\s*[:=]\\s*\\S")
+
 // isLogfmt returns true when ≥60% of space-separated tokens look like key=value.
 func isLogfmt(line string) bool {
-	reKV := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*=`)
 	tokens := strings.Fields(line)
 	if len(tokens) < 2 {
 		return false
 	}
 	matches := 0
 	for _, t := range tokens {
-		if reKV.MatchString(t) {
+		if logfmtKey.MatchString(t) {
 			matches++
 		}
 	}
@@ -109,8 +111,7 @@ func isLogfmt(line string) bool {
 
 // isKVPairs returns true when the line contains ≥2 key=value or key:value pairs.
 func isKVPairs(line string) bool {
-	reKV := regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_.\-]*\s*[:=]\s*\S`)
-	matches := reKV.FindAllString(line, -1)
+	matches := pairKey.FindAllStringIndex(line, 2)
 	return len(matches) >= 2
 }
 

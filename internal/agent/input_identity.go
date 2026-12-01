@@ -2,6 +2,8 @@ package agent
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +14,32 @@ import (
 func deliverySourceIdentity(nodeID, path string, state cursor) string {
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d", nodeID, path, state.Device, state.Inode, state.Generation)))
 	return fmt.Sprintf("%x", hash[:24])
+}
+
+// Each tail owns its cache. Offsets and event numbers change on every row;
+// only the file generation, file identity, path and node identify the source.
+type deliveryIdentityCache struct {
+	node, path    string
+	device, inode uint64
+	generation    int64
+	encoded       [64]byte
+}
+
+func (c *deliveryIdentityCache) recordID(node, path string, state cursor) string {
+	if c.encoded[0] == 0 || c.node != node || c.path != path || c.device != state.Device || c.inode != state.Inode || c.generation != state.Generation {
+		copy(c.encoded[:48], deliverySourceIdentity(node, path, state))
+		c.node, c.path = node, path
+		c.device, c.inode, c.generation = state.Device, state.Inode, state.Generation
+	}
+	var ordinal [8]byte
+	binary.BigEndian.PutUint64(ordinal[:], uint64(state.Events))
+	hex.Encode(c.encoded[48:], ordinal[:])
+	return string(c.encoded[:])
+}
+
+func quarantineDeliveryID(deliveryID string) string {
+	digest := sha256.Sum256([]byte(deliveryID))
+	return "q-" + hex.EncodeToString(digest[:16])
 }
 
 // One physical source must have one cursor owner. Repeated paths, symlinks and

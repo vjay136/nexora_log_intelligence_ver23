@@ -59,18 +59,24 @@ func Infer(s string) string {
 
 // Coerce converts a string value to its inferred Go type.
 func Coerce(s string) interface{} {
-	switch Infer(s) {
-	case "integer":
+	// IP, email, URL and timestamp classifications all retain the input string.
+	if reBool.MatchString(s) {
+		lower := strings.ToLower(s)
+		return lower == "true" || lower == "yes" || lower == "on"
+	}
+	if s == "" {
+		return s
+	}
+	first := s[0]
+	if first == '+' || first == '-' || ('0' <= first && first <= '9') {
 		if v, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return v
 		}
-	case "float":
-		if v, err := strconv.ParseFloat(s, 64); err == nil {
-			return v
-		}
-	case "boolean":
-		lower := strings.ToLower(s)
-		return lower == "true" || lower == "yes" || lower == "on"
+	} else if !strings.ContainsRune(".iInN", rune(first)) {
+		return s
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		return v
 	}
 	return s
 }

@@ -1385,7 +1385,7 @@ func (s *Server) listParserSync(w http.ResponseWriter, r *http.Request) {
 			pendingClients++
 		}
 		code, next := parserSyncPolicyClientBlocker(node, bundle, minimumKVRelease, acknowledged, state)
-		clients = append(clients, map[string]any{"blocking_code": code, "next_action": next, "runtime_inventory": state["runtime_inventory"], "node_id": node.ID, "hostname": node.Hostname, "desired_revision": revisions, "desired_hash": desired, "applied_revision": state["active_asset_revisions"], "applied_hash": applied, "acknowledged_bundle_hash": applied, "exact_acknowledgement": acknowledged, "last_seen": state["last_seen"], "status": status, "drifted": drift, "error": state["asset_sync_error"]})
+		clients = append(clients, map[string]any{"blocking_code": code, "next_action": next, "runtime_inventory": state["runtime_inventory"], "node_id": node.ID, "hostname": node.Hostname, "desired_revision": revisions, "desired_hash": desired, "applied_revision": state["active_asset_revisions"], "applied_hash": applied, "acknowledged_bundle_hash": applied, "exact_acknowledgement": acknowledged, "last_seen": nullableTime(node.LastSeen), "status": status, "drifted": drift, "error": state["asset_sync_error"]})
 	}
 	sort.Slice(clients, func(i, j int) bool { return fmt.Sprint(clients[i]["node_id"]) < fmt.Sprint(clients[j]["node_id"]) })
 	var latest *rolloutRecord

@@ -1,0 +1,36 @@
+groups:
+  - name: nli-controller-audit
+    rules:
+      - alert: NLIAuditDiskWarning
+        expr: nli_controller_audit_disk_pressure == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Audit disk space is low on {{ $labels.instance }}"
+      - alert: NLIAuditDiskCritical
+        expr: nli_controller_audit_disk_pressure == 2
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit disk space is critical on {{ $labels.instance }}"
+      - alert: NLIAuditArchiveError
+        expr: nli_controller_audit_archive_errors > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit archival failed on {{ $labels.instance }}"
+      - alert: NLIAuditChainUnverified
+        expr: nli_controller_audit_chain_verified == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Audit chain verification needs attention on {{ $labels.instance }}"
+      - alert: NLIAuditDiskStatusUnavailable
+        expr: (up{job="nli-controller"} == 1) unless on(job, instance) nli_controller_audit_disk_pressure
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The controller at {{ $labels.instance }} has stopped reporting audit disk status"

@@ -96,7 +96,7 @@ func (router *V5Router) routeV5CustomerIdentified(result *V5ParseResult, family,
 		// A successful payload may intentionally become {} after removal.
 		filtered := *result.EventPayload
 		filtered.Fields = router.customerFields(result.EventPayload.Fields)
-		payload, err := json.Marshal(filtered.WithSourceOrder(metadata.FieldEvidence))
+		payload, err := filtered.WithSourceOrder(metadata.FieldEvidence).MarshalJSON()
 		if err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func (router *V5Router) RouteLegacyWithEvidence(eventData map[string]interface{}
 	var customerErr error
 	if (route == "normal" || route == "warning") && len(eventData) > 0 {
 		event := telemetry.EventPayload{Fields: router.customerFields(eventData)}
-		payload, err := json.Marshal(event.WithSourceOrder(evidence))
+		payload, err := event.WithSourceOrder(evidence).MarshalJSON()
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,6 @@
 {
   "schema_version": "1",
-  "descriptor_count": 32,
+  "descriptor_count": 39,
   "addressable_series_floor": 25000,
   "addressability_explanation": "Each of the 25 client descriptors can address 1,000 observed node_id values. This is dimensional addressability, not a count of live clients or measurements. Stream series also vary by observed source and phase. Only live measurements are exported.",
   "endpoints": {
@@ -389,6 +389,83 @@
       ],
       "unit": "boolean",
       "source": "latest stream telemetry"
+    },
+    {
+      "name": "nli_controller_audit_disk_available_bytes",
+      "group": "controller",
+      "type": "gauge",
+      "help": "Filesystem bytes available to the controller process.",
+      "labels": [],
+      "unit": "bytes",
+      "source": "audit archive",
+      "availability": "Available when audit filesystem statistics are available.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_disk_total_bytes",
+      "group": "controller",
+      "type": "gauge",
+      "help": "Total bytes on the audit filesystem.",
+      "labels": [],
+      "unit": "bytes",
+      "source": "audit archive",
+      "availability": "Available when audit filesystem statistics are available.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_disk_pressure",
+      "group": "controller",
+      "type": "gauge",
+      "help": "Audit filesystem pressure level, 0 healthy, 1 warning, 2 critical.",
+      "labels": [],
+      "unit": "level",
+      "source": "audit archive",
+      "availability": "Available when audit filesystem statistics are available.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_archive_bytes",
+      "group": "controller",
+      "type": "gauge",
+      "help": "Total compressed bytes in audit archives.",
+      "labels": [],
+      "unit": "bytes",
+      "source": "audit archive",
+      "availability": "Exported by the controller OpenMetrics endpoint.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_archive_segments",
+      "group": "controller",
+      "type": "gauge",
+      "help": "Completed compressed audit segments.",
+      "labels": [],
+      "unit": "segments",
+      "source": "audit archive",
+      "availability": "Exported by the controller OpenMetrics endpoint.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_archive_errors",
+      "group": "controller",
+      "type": "gauge",
+      "help": "One while audit archival reports an error.",
+      "labels": [],
+      "unit": "boolean",
+      "source": "audit archive",
+      "availability": "Exported by the controller OpenMetrics endpoint.",
+      "endpoint": "controller"
+    },
+    {
+      "name": "nli_controller_audit_chain_verified",
+      "group": "controller",
+      "type": "gauge",
+      "help": "One when the most recent full audit verification succeeded.",
+      "labels": [],
+      "unit": "boolean",
+      "source": "audit archive",
+      "availability": "Exported by the controller OpenMetrics endpoint.",
+      "endpoint": "controller"
     }
   ],
   "client_descriptors": [
@@ -539,6 +616,72 @@
       "unit": "fields",
       "source": "client log policy runtime statistics",
       "availability": "Always exported by client /metrics; process-local cumulative count, reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_loki_active_writers",
+      "group": "client",
+      "type": "gauge",
+      "help": "Configured writers (loki).",
+      "labels": [],
+      "unit": "writers",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_loki_delivered_total",
+      "group": "client",
+      "type": "counter",
+      "help": "Records acknowledged by the destination (loki).",
+      "labels": [],
+      "unit": "records",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_loki_failed_delivery_attempts_total",
+      "group": "client",
+      "type": "counter",
+      "help": "Record delivery attempts that failed (loki).",
+      "labels": [],
+      "unit": "records",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_clickhouse_active_writers",
+      "group": "client",
+      "type": "gauge",
+      "help": "Configured writers (clickhouse).",
+      "labels": [],
+      "unit": "writers",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_clickhouse_delivered_total",
+      "group": "client",
+      "type": "counter",
+      "help": "Records acknowledged by the destination (clickhouse).",
+      "labels": [],
+      "unit": "records",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
+      "endpoint": "client"
+    },
+    {
+      "name": "nli_clickhouse_failed_delivery_attempts_total",
+      "group": "client",
+      "type": "counter",
+      "help": "Record delivery attempts that failed (clickhouse).",
+      "labels": [],
+      "unit": "records",
+      "source": "client remote delivery writer",
+      "availability": "Always exported by client /metrics. Counters reset at agent restart.",
       "endpoint": "client"
     }
   ]

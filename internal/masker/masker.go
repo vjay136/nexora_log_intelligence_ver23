@@ -45,8 +45,9 @@ var (
 	reInt   = regexp.MustCompile(`\b\d{2,}\b`) // 2+ digit standalone integers
 	rePath  = regexp.MustCompile(`(?:/[^\s"';\[\]{}]+)+|(?:[A-Za-z]:\\[^\s"';\[\]{}]+)`)
 
-	reSecretKey   = regexp.MustCompile(`(?i)password|secret|token|api_?key|credential|passwd|auth`)
-	reSecretValue = regexp.MustCompile(`(?i)((?:password|secret|token|api_?key|credential|passwd|auth)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s:,;{}\[\]]+)`)
+	secretKeyParts = []string{"password", "secret", "token", "apikey", "api_key", "credential", "passwd", "auth"}
+	reSecretKey    = regexp.MustCompile("(?i)" + strings.Join(secretKeyParts, "|"))
+	reSecretValue  = regexp.MustCompile(`(?i)((?:password|secret|token|api_?key|credential|passwd|auth)\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s:,;{}\[\]]+)`)
 )
 
 // Config controls which mask types are active. All enabled by default.
@@ -178,7 +179,19 @@ func MaskSecrets(s string) string {
 
 // MaskSecretKey returns true if a field key looks like it holds a secret.
 func MaskSecretKey(key string) bool {
-	return reSecretKey.MatchString(key)
+	// Use the Unicode case-folding matcher for all non-ASCII keys.
+	for i := 0; i < len(key); i++ {
+		if key[i] >= 0x80 {
+			return reSecretKey.MatchString(key)
+		}
+	}
+	key = strings.ToLower(key)
+	for _, part := range secretKeyParts {
+		if strings.Contains(key, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // MaskValue recursively masks secret fields in a map/slice/string value.

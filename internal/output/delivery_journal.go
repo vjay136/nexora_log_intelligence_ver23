@@ -67,7 +67,9 @@ func openDeliveryJournal(path string) (*deliveryJournal, error) {
 		}
 		if err == io.EOF {
 			if len(line) > 0 {
-				if err = f.Truncate(good); err != nil {
+				// Windows append-only handles cannot truncate. The caller holds the
+				// WAL lock, so a separate write handle still names this generation.
+				if err = os.Truncate(path, good); err != nil {
 					f.Close()
 					return nil, err
 				}
@@ -140,7 +142,7 @@ func syncDeliveryParents(path string) error {
 	}
 }
 func entryComplete(entry deliveryEntry) (bool, error) {
-	f, err := os.Open(entry.Path)
+	f, err := os.OpenFile(entry.Path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		if entry.Offset == 0 {
 			return false, nil
@@ -169,21 +171,39 @@ func entryComplete(entry deliveryEntry) (bool, error) {
 	if hex.EncodeToString(hash[:]) != entry.SHA256 {
 		return false, fmt.Errorf("pending output bytes differ from durable append intent")
 	}
-	return true, nil
+	// A process interruption can leave a complete range in the kernel cache
+	// before its original writer fsyncs it. Persist it before recording recovery.
+	if err := f.Sync(); err != nil {
+		return false, err
+	}
+	return true, syncDeliveryDirectory(filepath.Dir(entry.Path))
 }
 func (j *deliveryJournal) append(entry deliveryEntry) error {
-	data, err := json.Marshal(entry)
-	if err != nil {
+	return j.appendGroup([]deliveryEntry{entry})
+}
+
+// Each entry remains an independently readable line in the existing WAL format.
+func (j *deliveryJournal) appendGroup(entries []deliveryEntry) error {
+	var data bytes.Buffer
+	encoder := json.NewEncoder(&data)
+	for _, entry := range entries {
+		start := data.Len()
+		if err := encoder.Encode(entry); err != nil {
+			return err
+		}
+		if data.Len()-start > 8192 {
+			return fmt.Errorf("delivery journal entry exceeds bounds")
+		}
+	}
+	n, err := j.file.Write(data.Bytes())
+	if err != nil || n != data.Len() {
+		j.knownSize = -1
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return err
 	}
-	data = append(data, '\n')
-	if len(data) > 8192 {
-		return fmt.Errorf("delivery journal entry exceeds bounds")
-	}
-	if _, err = j.file.Write(data); err != nil {
-		return err
-	}
-	j.knownSize += int64(len(data))
+	j.knownSize += int64(n)
 	if err = j.file.Sync(); err != nil {
 		j.knownSize = -1
 		return err
@@ -203,14 +223,32 @@ func (j *deliveryJournal) close() error {
 // input cursor replayable without appending already-durable local rows again.
 // Direct Write remains buffered for callers without source identities.
 func (w *FileWriter) WriteIdentified(envelope []byte, route, id string) (resultErr error) {
-	if !w.acceptsRoute(route) {
+	return w.writeIdentifiedGroup([]outputRequest{{envelope: envelope, route: route, id: id}})
+}
+
+const maxDeliveryGroupBytes = 16 << 20
+const maxDeliveryGroupRows = 1024
+
+func (w *FileWriter) writeIdentifiedGroup(requests []outputRequest) (resultErr error) {
+	var rows []outputRequest
+	seen := make(map[string]bool, len(requests))
+	for _, r := range requests {
+		if !w.acceptsRoute(r.route) {
+			continue
+		}
+		if len(r.id) != 64 {
+			return fmt.Errorf("invalid source delivery identity")
+		}
+		if len(r.envelope) >= maxDeliveryGroupBytes {
+			return fmt.Errorf("identified output with newline exceeds 16 MiB")
+		}
+		if !seen[r.id] {
+			rows = append(rows, r)
+			seen[r.id] = true
+		}
+	}
+	if len(rows) == 0 {
 		return nil
-	}
-	if len(id) != 64 {
-		return fmt.Errorf("invalid source delivery identity")
-	}
-	if len(envelope) > 16<<20 {
-		return fmt.Errorf("identified output exceeds 16 MiB")
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -227,11 +265,9 @@ func (w *FileWriter) WriteIdentified(envelope []byte, route, id string) (resultE
 		return err
 	}
 	j := w.delivery
-	if j.committed[id] {
+	missing := j.uncommittedRows(rows)
+	if len(missing) == 0 {
 		return nil
-	}
-	if len(j.committed)+len(j.pending) >= maxPendingDeliveryReceipts {
-		return fmt.Errorf("unacknowledged local delivery capacity exceeded; restore required destination and retry")
 	}
 	path, err := resolveFilePath(w.cfg, w.now().UTC())
 	if err != nil {
@@ -257,35 +293,88 @@ func (w *FileWriter) WriteIdentified(envelope []byte, route, id string) (resultE
 			}
 		}()
 	}
-	if err = w.recoverDeliveryLocked(""); err != nil {
-		return err
+	if len(j.pending) > 0 {
+		if err = w.recoverDeliveryLocked(""); err != nil {
+			return err
+		}
+		missing = j.uncommittedRows(missing)
+		if len(missing) == 0 {
+			return nil
+		}
 	}
-	if j.committed[id] {
-		return nil
+	if len(j.committed)+len(j.pending)+len(missing) > maxPendingDeliveryReceipts {
+		return fmt.Errorf("unacknowledged local delivery capacity exceeded; restore required destination and retry")
 	}
 	if err := w.ensureCurrentFile(path); err != nil {
 		return err
 	}
 	maxBytes := w.cfg.MaxMB * 1024 * 1024
-	if maxBytes > 0 && w.currentSize+int64(len(envelope))+1 > maxBytes {
-		if err = w.rotate(path); err != nil {
+	for len(missing) > 0 {
+		if maxBytes > 0 && w.currentSize+int64(len(missing[0].envelope))+1 > maxBytes {
+			if err := w.rotate(path); err != nil {
+				return err
+			}
+		}
+		count, size := 1, len(missing[0].envelope)+1
+		for count < len(missing) && count < maxDeliveryGroupRows {
+			next := size + len(missing[count].envelope) + 1
+			if next > maxDeliveryGroupBytes || maxBytes > 0 && w.currentSize+int64(next) > maxBytes {
+				break
+			}
+			count++
+			size = next
+		}
+		if err := w.appendDeliveryGroup(path, missing[:count], size); err != nil {
 			return err
 		}
+		missing = missing[count:]
 	}
-	if err = w.flushAndSyncLocked(); err != nil {
+	return nil
+}
+
+func (j *deliveryJournal) uncommittedRows(rows []outputRequest) []outputRequest {
+	missing := rows[:0]
+	for _, row := range rows {
+		if !j.committed[row.id] {
+			missing = append(missing, row)
+		}
+	}
+	return missing
+}
+
+// All intents identify the same indivisible append range. Even with a torn WAL
+// tail, recovery either verifies the complete range or truncates its partial
+// tail to the shared offset. No output bytes are written until all intents are
+// durable, and no rotation or subsequent group can enter before every commit.
+func (w *FileWriter) appendDeliveryGroup(path string, rows []outputRequest, size int) error {
+	if err := w.flushAndSyncLocked(); err != nil {
 		return err
 	}
 	info, err := w.file.Stat()
 	if err != nil {
 		return err
 	}
-	payload := append(append([]byte(nil), envelope...), '\n')
-	hash := sha256.Sum256(payload)
-	entry := deliveryEntry{Kind: "intent", ID: id, Path: path, Offset: info.Size(), Length: len(payload), SHA256: hex.EncodeToString(hash[:])}
-	if err = j.append(entry); err != nil {
+	payload := make([]byte, 0, size)
+	for _, row := range rows {
+		payload = append(payload, row.envelope...)
+		payload = append(payload, '\n')
+	}
+	digest := sha256.Sum256(payload)
+	template := deliveryEntry{Kind: "intent", Path: path, Offset: info.Size(), Length: len(payload), SHA256: hex.EncodeToString(digest[:])}
+	intents := make([]deliveryEntry, len(rows))
+	commits := make([]deliveryEntry, len(rows))
+	for i, row := range rows {
+		intents[i] = template
+		intents[i].ID = row.id
+		commits[i] = deliveryEntry{Kind: "commit", ID: row.id}
+	}
+	j := w.delivery
+	if err := j.appendGroup(intents); err != nil {
 		return err
 	}
-	j.pending[id] = entry
+	for _, entry := range intents {
+		j.pending[entry.ID] = entry
+	}
 	if _, err = w.file.Write(payload); err != nil {
 		return err
 	}
@@ -296,11 +385,13 @@ func (w *FileWriter) WriteIdentified(envelope []byte, route, id string) (resultE
 	if err = syncDeliveryDirectory(filepath.Dir(path)); err != nil {
 		return err
 	}
-	if err = j.append(deliveryEntry{Kind: "commit", ID: id}); err != nil {
+	if err = j.appendGroup(commits); err != nil {
 		return err
 	}
-	j.committed[id] = true
-	delete(j.pending, id)
+	for _, entry := range commits {
+		j.committed[entry.ID] = true
+		delete(j.pending, entry.ID)
+	}
 	return nil
 }
 func recoverPartialEntry(entry deliveryEntry) error {
@@ -479,6 +570,7 @@ func (w *FileWriter) loadDeliveryLocked(path string) error {
 	return nil
 }
 func (w *FileWriter) recoverDeliveryLocked(onlyPath string) error {
+	checked := make(map[deliveryEntry]string)
 	for id, entry := range w.delivery.pending {
 		if onlyPath != "" {
 			a, _ := filepath.Abs(onlyPath)
@@ -487,24 +579,31 @@ func (w *FileWriter) recoverDeliveryLocked(onlyPath string) error {
 				continue
 			}
 		}
-		complete, err := entryComplete(entry)
-		if err != nil {
-			return err
-		}
-		kind := "abort"
-		if complete {
-			kind = "commit"
-			w.delivery.committed[id] = true
-		} else {
-			if err = recoverPartialEntry(entry); err != nil {
+		appendRange := entry
+		appendRange.ID = ""
+		kind := checked[appendRange]
+		if kind == "" {
+			complete, err := entryComplete(entry)
+			if err != nil {
 				return err
 			}
-			if w.currentPath == entry.Path {
-				w.currentSize = entry.Offset
+			kind = "commit"
+			if !complete {
+				kind = "abort"
+				if err := recoverPartialEntry(entry); err != nil {
+					return err
+				}
+				if w.currentPath == entry.Path {
+					w.currentSize = entry.Offset
+				}
 			}
+			checked[appendRange] = kind
 		}
-		if err = w.delivery.append(deliveryEntry{Kind: kind, ID: id}); err != nil {
+		if err := w.delivery.append(deliveryEntry{Kind: kind, ID: id}); err != nil {
 			return err
+		}
+		if kind == "commit" {
+			w.delivery.committed[id] = true
 		}
 		delete(w.delivery.pending, id)
 	}

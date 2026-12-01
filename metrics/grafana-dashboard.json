@@ -381,6 +381,19 @@
       ],
       "title": "Selective input and output policy counters",
       "type": "timeseries"
+    },
+    {
+      "id": 9,
+      "title": "Fleet input, normalized output and Loki delivery",
+      "description": "Five-minute rates from client scrapes. Delivery counts acknowledged Loki entries across the configured writers. Filters, quarantine, multiple destinations and retry lag affect these series.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 48},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(nli_logs_received_total{job=\"nli-client\"}[5m]))", "legendFormat": "read/s"},
+        {"refId": "B", "expr": "sum(rate(nli_logs_parsed_total{job=\"nli-client\"}[5m]))", "legendFormat": "parsed/s"},
+        {"refId": "C", "expr": "sum(rate(nli_loki_delivered_total{job=\"nli-client\"}[5m]))", "legendFormat": "Loki acknowledged/s"}
+      ]
     }
   ],
   "refresh": "30s",
@@ -413,5 +426,5 @@
   "timezone": "browser",
   "title": "NLI Operations",
   "uid": "nli-operations",
-  "version": 1
+  "version": 2
 }

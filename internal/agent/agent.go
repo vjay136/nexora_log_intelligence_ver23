@@ -5,7 +5,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -383,8 +382,10 @@ type cursor struct {
 }
 
 type tail struct {
+	identity              deliveryIdentityCache
 	input                 InputConfig
 	file                  *os.File
+	reader                *bufio.Reader
 	state                 cursor
 	hasCheckpoint         bool
 	ml                    *multiline.Assembler
@@ -614,6 +615,11 @@ func readRecord(reader *bufio.Reader) (string, int64, bool, bool, error) {
 	for {
 		chunk, err := reader.ReadSlice('\n')
 		consumed += int64(len(chunk))
+		// Most records fit in a single read. Make the owned string directly
+		// while the reader's slice is valid, avoiding a second record copy.
+		if len(data) == 0 && err == nil && len(chunk) <= engine.MaxLine {
+			return strings.TrimRight(string(chunk), "\r\n"), consumed, true, false, nil
+		}
 		available := engine.MaxLine - len(data)
 		if available > 0 {
 			n := len(chunk)
@@ -966,10 +972,8 @@ func Run(ctx context.Context, c Config, once bool) (runErr error) {
 			service = parserService
 		}
 		started := time.Now()
-		deliveryID := fmt.Sprintf("%s%016x", deliverySourceIdentity(nodeID, t.input.Path, t.state), uint64(t.state.Events))
-		quarantineID := fmt.Sprintf("%x", sha256.Sum256([]byte(deliveryID)))
+		deliveryID := t.identity.recordID(nodeID, t.input.Path, t.state)
 		retainRaw := func(record quarantine.Record) error {
-			record.ID = "q-" + quarantineID[:32]
 			payload, err := json.Marshal(record)
 			if err != nil {
 				return err
@@ -1003,7 +1007,7 @@ func Run(ctx context.Context, c Config, once bool) (runErr error) {
 				if v5Result.Quarantined && len(quarantinePaths) > 0 {
 					metadata := v5Result.ParseTelemetry
 					record := quarantine.New(nodeID, t.input.Service, t.input.Path, uint64(t.state.Line+1), line, metadata.PolicyHash, metadata.AttemptCount, metadata.ErrorCodes, time.Now().UTC())
-					record.ID = "q-" + quarantineID[:32]
+					record.ID = quarantineDeliveryID(deliveryID)
 					metadata.QuarantineID, metadata.QuarantineStatus, metadata.QuarantineAttempt = record.ID, record.Status, record.AttemptCount
 					if err := retainRaw(record); err != nil {
 						return fmt.Errorf("queue raw quarantine retention: %w", err)
@@ -1088,7 +1092,7 @@ func Run(ctx context.Context, c Config, once bool) (runErr error) {
 		var quarantineRecord *quarantine.Record
 		if (envelope.Meta.Route == "quarantine" || envelope.Meta.Route == "unknown") && len(quarantinePaths) > 0 {
 			record := quarantine.New(nodeID, t.input.Service, t.input.Path, uint64(t.state.Line+1), line, "", 1, envelope.Meta.Errors, time.Now().UTC())
-			record.ID = "q-" + quarantineID[:32]
+			record.ID = quarantineDeliveryID(deliveryID)
 			quarantineRecord = &record
 			if err := retainRaw(record); err != nil {
 				return fmt.Errorf("queue raw quarantine retention: %w", err)
@@ -1386,7 +1390,11 @@ func Run(ctx context.Context, c Config, once bool) (runErr error) {
 		if _, e = t.file.Seek(t.state.Offset, io.SeekStart); e != nil {
 			return e
 		}
-		reader := bufio.NewReaderSize(t.file, 64*1024)
+		if t.reader == nil {
+			t.reader = bufio.NewReaderSize(t.file, 64*1024)
+		} else {
+			t.reader.Reset(t.file)
+		}
 
 		processed := 0
 		lastLiveProgress := time.Now()
@@ -1404,7 +1412,7 @@ func Run(ctx context.Context, c Config, once bool) (runErr error) {
 			}
 			readStarted := time.Now()
 			recordStart := t.state.Offset
-			raw, n, complete, oversized, e := readRecord(reader)
+			raw, n, complete, oversized, e := readRecord(t.reader)
 			if e != nil {
 				return e
 			}

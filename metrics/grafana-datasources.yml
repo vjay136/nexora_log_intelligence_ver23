@@ -1,0 +1,14 @@
+apiVersion: 1
+datasources:
+  - name: NLI Metrics
+    uid: nli-prometheus
+    type: prometheus
+    access: proxy
+    url: $NLI_PROMETHEUS_QUERY_URL
+    editable: false
+  - name: NLI Logs
+    uid: nli-loki
+    type: loki
+    access: proxy
+    url: $NLI_LOKI_QUERY_URL
+    editable: false

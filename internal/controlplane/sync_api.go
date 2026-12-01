@@ -47,7 +47,11 @@ func (s *Server) canonicalSyncSnapshot(parent context.Context) map[string]any {
 		controllerHealth = "degraded"
 	}
 	auditStatus := "ok"
-	if err := s.audit.Verify(); err != nil {
+	archive := s.audit.Status()
+	if archive.Status == "degraded" {
+		controllerHealth = "degraded"
+	}
+	if archive.VerificationError != "" {
 		auditStatus = "tampered"
 		controllerHealth = "degraded"
 	}
@@ -82,7 +86,7 @@ func (s *Server) canonicalSyncSnapshot(parent context.Context) map[string]any {
 		"subsystems":         s.subsystemSyncSnapshot(ctx, snapshot),
 		"controller":         controller,
 		"infrastructure":     map[string]any{"clients": clientMetrics},
-		"storage":            map[string]any{"status": storageStatus, "diagnostic": storageError, "quarantine_status": quarantineStatus, "audit_chain": auditStatus},
+		"storage":            map[string]any{"status": storageStatus, "diagnostic": storageError, "quarantine_status": quarantineStatus, "audit_chain": auditStatus, "audit_archive": archive},
 	}
 }
 
@@ -384,7 +388,7 @@ func (s *Server) replayQueueSnapshot(ctx context.Context, now time.Time) map[str
 
 func (s *Server) releaseReadinessSnapshot(ctx context.Context, now time.Time) map[string]any {
 	result := map[string]any{"status": "ready", "updated_at": now, "managed_nodes": 0, "release_drifted_nodes": 0, "evidence": "persisted desired and reported active release hashes"}
-	docs, err := s.metadata.List(ctx, "fleet-sync", metastore.Query{Limit: 1000})
+	docs, err := s.listParserSyncDocuments(ctx, "fleet-sync", "", parserSyncTargetLimit)
 	if err != nil {
 		result["status"], result["state"], result["reason"] = telemetry.FreshnessCollectionFailed, "unavailable", "fleet release evidence collection failed"
 		return result

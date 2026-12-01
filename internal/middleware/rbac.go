@@ -321,10 +321,13 @@ func (sm *SecurityMiddleware) Wrap(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			key := getRemoteIP(r)
 			budget := sm.RateLimit
-			if r.URL.Path == "/api/v1/node/terminal/exchange" && sm.TerminalNodeIdentity != nil {
+			if strings.HasPrefix(r.URL.Path, "/api/v1/node/") && r.URL.Path != "/api/v1/node/register" && sm.TerminalNodeIdentity != nil {
 				if nodeID, ok := sm.TerminalNodeIdentity(r); ok && nodeID != "" {
-					key = "terminal-node:" + nodeID
-					budget = 600
+					key = "fleet-node:" + nodeID
+					if r.URL.Path == "/api/v1/node/terminal/exchange" {
+						key = "terminal-node:" + nodeID
+						budget = 600
+					}
 				}
 			}
 			// An authenticated interactive terminal has its own bounded budget.

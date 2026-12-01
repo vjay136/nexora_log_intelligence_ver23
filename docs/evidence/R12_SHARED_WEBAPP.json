@@ -1,0 +1,122 @@
+{
+  "controller_binary_sha256": "22dcd940c1adc69b25cb3e61360b393cf447ec248a37916e9e046275f6af5e37",
+  "database": "isolated local controller metadata",
+  "observability_service": "grafana/grafana:12.1.1",
+  "controller_and_grafana_limits": {
+    "swap_gib": 0,
+    "memory_gib": 2,
+    "vcpus": 2
+  },
+  "browser": "headless Microsoft Edge, external to controller container",
+  "mock_http_ui_suite": {
+    "startTime": "2026-12-01T20:16:40.055Z",
+    "duration": 464977.595,
+    "expected": 190,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  },
+  "live_controller_browser_suite": {
+    "startTime": "2026-12-01T20:15:18.793Z",
+    "duration": 396768.738,
+    "expected": 16,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  },
+  "live_workflows": [
+    {
+      "title": "R8 real provider form verifies two NVIDIA-compatible profiles, JSON/SSE vision and incomplete acknowledgements",
+      "passed": true
+    },
+    {
+      "title": "R8 real configured AI returns a separate native mapping proposal and requires explicit import",
+      "passed": true
+    },
+    {
+      "title": "R8 actual controller preserves a FieldSense draft across all eight designs and saves the reviewed form",
+      "passed": true
+    },
+    {
+      "title": "every enrolled administrator navigation route and visible inner tab renders",
+      "passed": true
+    },
+    {
+      "title": "Known Key Catalog can save one key without editing JSON or inventing an ID",
+      "passed": true
+    },
+    {
+      "title": "a workspace favorite survives reload and opens the original workspace",
+      "passed": true
+    },
+    {
+      "title": "premium login loads runtime assets and rejects invalid credentials",
+      "passed": true
+    },
+    {
+      "title": "V21 blank-panel regressions: every workspace renders authenticated controller responses",
+      "passed": true
+    },
+    {
+      "title": "R7 NFI maps compound tokens and colon pairs through the real controller and saved native candidate",
+      "passed": true
+    },
+    {
+      "title": "KVIE inspects a pipe tail and previews the same row through the packaged controller",
+      "passed": true
+    },
+    {
+      "title": "FieldSense manual controls keep live output and native controller evidence aligned",
+      "passed": true
+    },
+    {
+      "title": "R8 packaged Design Studio switches all eight styles without reposting or replacing a mapping draft",
+      "passed": true
+    },
+    {
+      "title": "legacy Assurance regressions: complete valid JSON, traversal, manual retention, exact log download and purge",
+      "passed": true
+    },
+    {
+      "title": "administrator can create a least-privilege user",
+      "passed": true
+    },
+    {
+      "title": "narrow viewport keeps every tab reachable",
+      "passed": true
+    },
+    {
+      "title": "credentials never POST while controller verification is pending or false",
+      "passed": true
+    }
+  ],
+  "admin_navigation_routes_opened": 58,
+  "visible_inner_tabs_activated": 58,
+  "controller_health_check_before_and_after": "passed",
+  "grafana_database_health_before_and_after": "ok",
+  "ai_provider": "synthetic loopback protocol fixture",
+  "scope": "Shared-resource Docker functional qualification. Fleet load, hosted provider quality, real Supabase, physical node actions and failure-domain availability require separate verification.",
+  "real_sample_proof": {
+    "fixture": "testdata/migration/smtp-in/smtp-golden.regressions.json",
+    "complete_typed_fields_matched": 26,
+    "deliberate_wrong_boolean": "one mismatch and failed Assurance verdict",
+    "download": "exact raw input plus newline",
+    "other_live_samples": [
+      "colon-delimited assignments through native parser draft",
+      "pipe-delimited assignments through manual inspector",
+      "manual FieldSense source mapping"
+    ]
+  },
+  "audit_panel_mock_states": [
+    "absent",
+    "warning",
+    "critical"
+  ],
+  "grafana_datasource_smoke": {
+    "agent_sha256": "746f502982f024d9d24573ceb359335798847cf4420dee5e45b50367b440e2dd",
+    "exact_loki_payloads": 256,
+    "prometheus_acknowledgements": 256,
+    "controller_in_log_path": false,
+    "cold_start": "First cold-start readiness attempt timed out. Retry allowed up to 240 seconds before delivery, and the payload comparison and acknowledgement check passed."
+  }
+}

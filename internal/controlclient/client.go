@@ -1473,6 +1473,9 @@ func (c *Client) requestJSONStatus(ctx context.Context, method, path string, inp
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
+		if strings.HasPrefix(path, "/api/v1/node/") && c.nodeID != "" {
+			req.Header.Set("X-NLI-Node-ID", c.nodeID)
+		}
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)

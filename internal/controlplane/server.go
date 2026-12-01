@@ -40,6 +40,8 @@ import (
 )
 
 type Config struct {
+	AuditSegmentBytes                int64    `json:"audit_segment_bytes,omitempty"`
+	StreamSourceCapacity int `json:"stream_source_capacity,omitempty"`
 	ListenAddress                    string   `json:"listen_address"`
 	StateDir                         string   `json:"state_dir"`
 	WebDir                           string   `json:"web_dir"`
@@ -151,6 +153,9 @@ type Server struct {
 }
 
 func New(cfg Config) (*Server, error) {
+	if cfg.StreamSourceCapacity < 0 || cfg.StreamSourceCapacity > 50000 {
+		return nil, fmt.Errorf("stream_source_capacity must be 0..50000")
+	}
 	applyConfigDefaults(&cfg)
 	if cfg.StateDir == "" {
 		return nil, errors.New("state_dir is required")
@@ -191,7 +196,7 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	auditLogger, err := auditlog.NewChainLog(filepath.Join(cfg.StateDir, "audit.jsonl"), auditKey)
+	auditLogger, err := auditlog.Open(filepath.Join(cfg.StateDir, "audit.jsonl"), auditKey, cfg.AuditSegmentBytes)
 	if err != nil {
 		return nil, fmt.Errorf("audit log: %w", err)
 	}
@@ -260,6 +265,9 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("metric history: %w", err)
 	}
 	s := &Server{cfg: cfg, startedAt: time.Now().UTC(), auth: authStore, fleet: fleet.New(filepath.Join(cfg.StateDir, "fleet.json")), rollouts: newRolloutStateManager(filepath.Join(cfg.StateDir, "rollouts.json")), parsers: registryStore, events: events, telemetry: telemetryController, streamTelemetry: NewStreamHub(128), metadata: storage, artifactStorage: artifactStorage, storageWarning: warning, audit: auditLogger, security: security, assurance: vault, assuranceDeps: assuranceDeps, hub: wsrelay.NewHub(), enrollmentToken: enrollment, enrollmentConsumedPath: filepath.Join(cfg.StateDir, "consumed-enrollment-tokens.sha256"), aiMetrics: &aiUsageStore{}, metricHistory: history, quarantine: quarantine, nupire: persistentNUPIREController{store: nupireStore}, notificationQueue: make(chan notificationDeliveryJob, 128), notificationWorkerDone: make(chan struct{})}
+	if cfg.StreamSourceCapacity > 0 {
+		s.streamTelemetry.maxSources = cfg.StreamSourceCapacity
+	}
 	security.TerminalNodeIdentity = func(r *http.Request) (string, bool) {
 		nodeID := r.Header.Get("X-NLI-Node-ID")
 		return nodeID, nodeID != "" && s.fleet.Authorize(nodeID, extractToken(r))
@@ -913,15 +921,22 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	metrics := &fleet.NodeMetrics{InputPolicyErrors: request.Metrics.InputPolicyErrors, Filtered: request.Metrics.Filtered, OutputFieldsRemoved: request.Metrics.OutputFieldsRemoved, LokiDelivery: request.Metrics.LokiDelivery, ClickHouseDelivery: request.Metrics.ClickHouseDelivery, Received: request.Metrics.Received, Parsed: request.Metrics.Parsed, Quarantined: request.Metrics.Quarantined, Errors: request.Metrics.Errors, ParseRate: request.Metrics.ParseRate, ParseLatencyMs: request.Metrics.ParseLatencyMs, CPUPercent: request.Metrics.CPUPercent, MemoryBytes: request.Metrics.MemoryBytes, MemoryPercent: request.Metrics.MemoryPercent, Load1: request.Metrics.Load1, Load5: request.Metrics.Load5, Load15: request.Metrics.Load15, HostMetricsAvailable: request.Metrics.HostMetricsAvailable, UPESMetricsAvailable: request.Metrics.UPESMetricsAvailable, UPESUniqueFailureSignatures: request.Metrics.UPESUniqueFailureSignatures, UPESObservedFailures: request.Metrics.UPESObservedFailures, UPESDiscoveryQueued: request.Metrics.UPESDiscoveryQueued, UPESDiscoveryDropped: request.Metrics.UPESDiscoveryDropped, UPESDiscoveryPending: request.Metrics.UPESDiscoveryPending}
-	if err := s.fleet.UpdateHeartbeat(request.NodeID, request.Version, request.ConfigHash, request.Health, request.Issues, parsers, metrics); err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+	if err := s.fleet.RecordHeartbeat(fleet.HeartbeatReport{
+		NodeID: request.NodeID, Version: request.Version, ConfigHash: request.ConfigHash,
+		Health: request.Health, Issues: request.Issues, Parsers: parsers, Metrics: metrics,
+		ReleaseID: request.ReleaseID, FeatureCapabilities: request.FeatureCapabilities,
+	}); err != nil {
+		if errors.Is(err, fleet.ErrUnknownNode) {
+			jsonError(w, err.Error(), http.StatusNotFound)
+		} else if errors.Is(err, fleet.ErrHeartbeatQueueFull) {
+			w.Header().Set("Retry-After", "1")
+			jsonError(w, "heartbeat queue full; retry shortly", http.StatusServiceUnavailable)
+		} else {
+			jsonError(w, "heartbeat persistence failed", http.StatusInternalServerError)
+		}
 		return
 	}
-	if err := s.fleet.UpdateFeatureCapabilities(request.NodeID, request.ReleaseID, request.FeatureCapabilities); err != nil {
-		jsonError(w, "node capability persistence failed", http.StatusInternalServerError)
-		return
-	}
-	s.updateSyncFromHeartbeat(request)
+	syncErr := s.updateSyncFromHeartbeat(request)
 	if !nodeSupportsLogPolicies(previousNode) {
 		current, _ := s.fleet.Get(request.NodeID)
 		if nodeSupportsLogPolicies(current) {
@@ -930,6 +945,11 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.terminal != nil && request.Terminal != nil {
 		s.terminal.observe(request.NodeID, *request.Terminal)
+	}
+	if syncErr != nil {
+		w.Header().Set("Retry-After", "1")
+		jsonError(w, "heartbeat sync state unavailable; retry shortly", http.StatusServiceUnavailable)
+		return
 	}
 	jsonOK(w, protocol.HeartbeatResponse{Status: "ok", DeliveryMetricsSupported: true, TerminalSupported: true})
 }
@@ -988,6 +1008,12 @@ func (s *Server) handleNodeStreamTelemetry(w http.ResponseWriter, r *http.Reques
 	s.metricIngestMu.Lock()
 	defer s.metricIngestMu.Unlock()
 	result := s.streamTelemetry.PublishBatch(request)
+	if result.Status == "source_capacity" {
+		w.Header().Set("X-NLI-Diagnostic-Code", "source_capacity")
+		w.Header().Set("Retry-After", "5")
+		jsonError(w, "controller stream source capacity reached; complete batch deferred", http.StatusServiceUnavailable)
+		return
+	}
 	if result.Status == "accepted" {
 		// The canonical live state has already accepted this batch. Retention is
 		// best-effort so a local history disk failure cannot trigger client retries

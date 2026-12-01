@@ -1,5 +1,5 @@
 %{!?nli_version:%global nli_version 23.0.0}
-%{!?nli_release:%global nli_release 10}
+%{!?nli_release:%global nli_release 12}
 Name:           nli-controller-agent
 Version:        %{nli_version}
 Release:        %{nli_release}%{?dist}
@@ -20,7 +20,7 @@ AutoReqProv:    no
 %global __os_install_post %{nil}
 
 %description
-Ver23 R11 (23.0.0-11) adds explicit terminal access approvals and inherited PTY scopes; disabled by default.
+Ver23 R12 (23.0.0-12) improves durable client processing and fleet telemetry.
 NLI v21 controller providing authenticated enrollment, fleet synchronization,
 rollouts, telemetry APIs, and the byte-verified webview_ver21 console.
 
@@ -48,8 +48,8 @@ cp -a web/. %{buildroot}%{_datadir}/nli/webview_ver21/
 find %{buildroot}%{_datadir}/nli/webview_ver21 -type d -exec chmod 0755 {} +
 find %{buildroot}%{_datadir}/nli/webview_ver21 -type f -exec chmod 0644 {} +
 install -m 0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
-install -m 0644 V23_R11_RELEASE_NOTES.md V22_19_1_RELEASE_NOTES.md All_NLI_features.md V21_R1_RELEASE_NOTES.md V21_R1_TEST_RESULTS.md V21_R2_RELEASE_NOTES.md V21_R2_TEST_RESULTS.md V21_R3_RELEASE_NOTES.md V21_R3_TEST_RESULTS.md V21_R4_RELEASE_NOTES.md V21_R4_TEST_RESULTS.md V21_R4_SURGICAL_DIAGNOSTICS_AND_VERIFICATION.md V21_R5_RELEASE_NOTES.md V21_R5_TEST_RESULTS.md V21_R6_RELEASE_NOTES.md V21_R6_TEST_RESULTS.md V21_R7_RELEASE_NOTES.md V21_R7_TEST_RESULTS.md V21_R7_MAPPING_DESIGN.md V21_R7_FIELD_MAPPING_GUIDE.md V21_R8_RELEASE_NOTES.md V21_R8_TEST_RESULTS.md V21_R8_DESIGN_ENGINE_DESIGN.md V21_R8_DESIGN_ENGINE_GUIDE.md V21_R8_OUTPUT_ACCOUNTING_GUIDE.md V21_R8_AI_PROVIDER_GUIDE.md V21_R9_RELEASE_NOTES.md V21_R9_TEST_RESULTS.md V21_R9_FIELD_MAPPING_GUIDE.md V21_R10_RELEASE_NOTES.md V21_R10_TEST_RESULTS.md V21_R10_MANAGER_DEMO.md nli-output-audit.py VER21_IMPLEMENTATION_PLAN.md %{buildroot}%{_docdir}/%{name}/
-install -m 0644 metrics/README.md metrics/metric-catalog.json metrics/prometheus-scrape.yml metrics/grafana-dashboard.json %{buildroot}%{_datadir}/nli/metrics/
+install -m 0644 V23_R12_RELEASE_NOTES.md V22_19_1_RELEASE_NOTES.md All_NLI_features.md V21_R1_RELEASE_NOTES.md V21_R1_TEST_RESULTS.md V21_R2_RELEASE_NOTES.md V21_R2_TEST_RESULTS.md V21_R3_RELEASE_NOTES.md V21_R3_TEST_RESULTS.md V21_R4_RELEASE_NOTES.md V21_R4_TEST_RESULTS.md V21_R4_SURGICAL_DIAGNOSTICS_AND_VERIFICATION.md V21_R5_RELEASE_NOTES.md V21_R5_TEST_RESULTS.md V21_R6_RELEASE_NOTES.md V21_R6_TEST_RESULTS.md V21_R7_RELEASE_NOTES.md V21_R7_TEST_RESULTS.md V21_R7_MAPPING_DESIGN.md V21_R7_FIELD_MAPPING_GUIDE.md V21_R8_RELEASE_NOTES.md V21_R8_TEST_RESULTS.md V21_R8_DESIGN_ENGINE_DESIGN.md V21_R8_DESIGN_ENGINE_GUIDE.md V21_R8_OUTPUT_ACCOUNTING_GUIDE.md V21_R8_AI_PROVIDER_GUIDE.md V21_R9_RELEASE_NOTES.md V21_R9_TEST_RESULTS.md V21_R9_FIELD_MAPPING_GUIDE.md V21_R10_RELEASE_NOTES.md V21_R10_TEST_RESULTS.md V21_R10_MANAGER_DEMO.md nli-output-audit.py VER21_IMPLEMENTATION_PLAN.md %{buildroot}%{_docdir}/%{name}/
+install -m 0644 metrics/README.md metrics/metric-catalog.json metrics/prometheus-scrape.yml metrics/prometheus-audit-alerts.yml metrics/grafana-datasources.yml metrics/grafana-dashboard.json %{buildroot}%{_datadir}/nli/metrics/
 
 %pre
 getent group nli >/dev/null || groupadd -r nli
@@ -112,6 +112,8 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %attr(0644,root,root) %{_datadir}/nli/metrics/README.md
 %attr(0644,root,root) %{_datadir}/nli/metrics/metric-catalog.json
 %attr(0644,root,root) %{_datadir}/nli/metrics/prometheus-scrape.yml
+%attr(0644,root,root) %{_datadir}/nli/metrics/prometheus-audit-alerts.yml
+%attr(0644,root,root) %{_datadir}/nli/metrics/grafana-datasources.yml
 %attr(0644,root,root) %{_datadir}/nli/metrics/grafana-dashboard.json
 %dir %attr(0750,nli,nli) /var/lib/nli-controller
 %doc %{_docdir}/%{name}/README.md
@@ -147,7 +149,7 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %doc %{_docdir}/%{name}/V21_R10_MANAGER_DEMO.md
 %doc %{_docdir}/%{name}/nli-output-audit.py
 %doc %{_docdir}/%{name}/VER21_IMPLEMENTATION_PLAN.md
-%doc %{_docdir}/%{name}/V23_R11_RELEASE_NOTES.md
+%doc %{_docdir}/%{name}/V23_R12_RELEASE_NOTES.md
 %doc %{_docdir}/%{name}/V22_19_1_RELEASE_NOTES.md
 
 %changelog

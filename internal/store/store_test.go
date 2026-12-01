@@ -14,6 +14,48 @@ import (
 	"time"
 )
 
+func TestLocalFleetHintsPreserveRevisionAndRestore(t *testing.T) {
+	root := t.TempDir()
+	s, err := newLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	doc := Document{Collection: "fleet-sync", ID: "node-1", State: "reported", Payload: json.RawMessage(`{}`)}
+	for i := 1; i <= 3; i++ {
+		d, err := s.Put(ctx, doc)
+		if err != nil || d.Revision != i {
+			t.Fatal(d, err)
+		}
+	}
+	restored := doc
+	restored.Revision = 9
+	data, _ := json.Marshal(restored)
+	dir := filepath.Join(root, "fleet-sync")
+	if err := os.WriteFile(filepath.Join(dir, "node-1--000000009.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(dir, later, later); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Get(ctx, doc.Collection, doc.ID, 0)
+	if err != nil || d.Revision != 9 {
+		t.Fatal(d, err)
+	}
+	d, err = s.Put(ctx, doc)
+	if err != nil || d.Revision != 10 {
+		t.Fatal(d, err)
+	}
+	if err := s.Delete(ctx, doc.Collection, doc.ID, true, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	d, err = s.Put(ctx, doc)
+	if err != nil || d.Revision != 1 {
+		t.Fatal(d, err)
+	}
+}
+
 func TestLocalRevisionAndPurge(t *testing.T) {
 	storage, err := Open(Config{Provider: "local", LocalDir: filepath.Join(t.TempDir(), "metadata")})
 	if err != nil {

@@ -7,6 +7,44 @@ import (
 	"testing"
 )
 
+func TestAuditReadWindowSurvivesWrapAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	key := bytes.Repeat([]byte{0x52}, 32)
+	log, err := NewChainLog(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1003; i++ {
+		if _, err := log.Append(Event{Action: "test", Resource: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err = NewChainLog(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if len(log.events) != 1000 {
+		t.Fatal("unbounded window")
+	}
+	rows := log.List(1000)
+	for i, e := range rows {
+		if e.Sequence != uint64(1003-i) {
+			t.Fatal(i, e.Sequence)
+		}
+	}
+	added, err := log.Append(Event{Action: "continued"})
+	if err != nil || added.Sequence != 1004 || added.Previous != rows[0].Hash {
+		t.Fatal(added, err)
+	}
+	if err := log.Verify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChainLogPersistsAndVerifies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	key := bytes.Repeat([]byte{0x42}, 32)

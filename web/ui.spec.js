@@ -1291,6 +1291,28 @@ test('Controller Gateway separates reachable controller from AI probe failure an
   await expect(gateway.getByText('sudo systemctl restart nli-controller-agent', {exact:false})).toBeVisible();
 });
 
+test('R12 system storage renders missing, warning and critical audit archive reports', async ({ page }) => {
+  await mockController(page);
+  let archive;
+  await page.route('**/api/v1/system', route => route.fulfill({ json: { audit_archive: archive } }));
+  await login(page);
+  const system = page.getByTestId('nav-system');
+  await system.click();
+  await expect(page.getByText('The controller has not reported audit storage health.')).toBeVisible();
+  for (const pressure of ['warning', 'critical']) {
+    archive = { disk_status: pressure, disk_available_bytes: 4194304, archived_segments: 17,
+      archived_bytes: 2097152, pending_segments: 3, active_bytes: 1048576, status: 'verified',
+      verified_at: '2026-12-01T10:00:00Z', archive_error: pressure === 'critical' ? 'Audit archive storage exhausted' : '' };
+    await page.getByTestId('nav-monitoring').click();
+    await system.click();
+    const panel = page.locator('.panel').filter({ has: page.getByRole('heading', { name: 'Audit storage', exact: true }) });
+    for (const value of [pressure, '4 MiB available', '17', '2 MiB compressed', '3', '1 MiB in the active segment', 'verified']) {
+      await expect(panel.getByText(value, { exact: true })).toBeVisible();
+    }
+    if (pressure === 'critical') await expect(panel.getByRole('alert')).toHaveText(archive.archive_error);
+  }
+});
+
 async function login(page) {
   await page.goto(origin);
   await expect(page.getByRole('button', { name: 'Sign in securely' })).toBeEnabled();
@@ -1486,9 +1508,9 @@ test('R8 Design Studio previews, applies, reverts and persists appearance withou
  await page.reload();await expect(page.locator('html')).toHaveAttribute('data-design','liquid-glass');await expect(page.locator('html')).toHaveAttribute('data-color-mode','light');await page.getByRole('button',{name:'Appearance',exact:true}).click();await studio.getByRole('button',{name:'Restore NLI default',exact:true}).click();await expect(page.locator('html')).toHaveAttribute('data-design','original');await expect(page.locator('html')).toHaveAttribute('data-color-mode','dark');
 });
 
-test('R8 eight designs cover every route in dark desktop and light mobile layouts',async({page})=>{
+for (const style of designStyles) test('R8 eight designs cover every route in dark desktop and light mobile layouts · '+style,async({page})=>{
  test.setTimeout(240000);await mockController(page);await login(page);const errors=[];page.on('pageerror',error=>errors.push(error.message));
- for(const style of designStyles){await page.evaluate(style=>window.NLIDesign.provider.apply({style,mode:'dark',accent:'blue'}),style);for(const tab of tabs){await page.getByTestId(`nav-${tab}`).click();await expect(page.locator('.error-state')).toHaveCount(0);await expect(page.locator('.loading-state')).toHaveCount(0);await expect(page.locator('#page')).toHaveAttribute('data-page',tab);}await page.setViewportSize({width:390,height:844});await page.evaluate(style=>window.NLIDesign.provider.apply({style,mode:'light',accent:'violet'}),style);for(const tab of tabs){await page.getByLabel('Toggle navigation').click();await page.getByTestId(`nav-${tab}`).click();await expect(page.locator('.error-state')).toHaveCount(0);await expect(page.locator('.loading-state')).toHaveCount(0);await expect(page.locator('#page')).toHaveAttribute('data-page',tab);if(['streams','outputs'].includes(tab)){await expect(page.locator('.record-accounting-help')).toContainText('File size is not a record count');await expect(page.locator('.record-accounting-help')).toContainText('nli-output-audit.py');}const overflow=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,offenders:[...document.querySelectorAll('body *')].map(node=>({tag:node.tagName,cls:node.className,right:node.getBoundingClientRect().right,width:node.getBoundingClientRect().width})).filter(item=>item.right>innerWidth+1&&item.width>0).slice(0,12)}));expect(overflow.scroll<=overflow.width,`${style}/${tab}: mobile overflow ${JSON.stringify(overflow)}`).toBe(true);}await page.setViewportSize({width:1280,height:720});}expect(errors).toEqual([]);
+ await page.evaluate(style=>window.NLIDesign.provider.apply({style,mode:'dark',accent:'blue'}),style);for(const tab of tabs){await page.getByTestId(`nav-${tab}`).click();await expect(page.locator('.error-state')).toHaveCount(0);await expect(page.locator('.loading-state')).toHaveCount(0);await expect(page.locator('#page')).toHaveAttribute('data-page',tab);}await page.setViewportSize({width:390,height:844});await page.evaluate(style=>window.NLIDesign.provider.apply({style,mode:'light',accent:'violet'}),style);for(const tab of tabs){await page.getByLabel('Toggle navigation').click();await page.getByTestId(`nav-${tab}`).click();await expect(page.locator('.error-state')).toHaveCount(0);await expect(page.locator('.loading-state')).toHaveCount(0);await expect(page.locator('#page')).toHaveAttribute('data-page',tab);if(['streams','outputs'].includes(tab)){await expect(page.locator('.record-accounting-help')).toContainText('File size is not a record count');await expect(page.locator('.record-accounting-help')).toContainText('nli-output-audit.py');}const overflow=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,offenders:[...document.querySelectorAll('body *')].map(node=>({tag:node.tagName,cls:node.className,right:node.getBoundingClientRect().right,width:node.getBoundingClientRect().width})).filter(item=>item.right>innerWidth+1&&item.width>0).slice(0,12)}));expect(overflow.scroll<=overflow.width,`${style}/${tab}: mobile overflow ${JSON.stringify(overflow)}`).toBe(true);}await page.setViewportSize({width:1280,height:720});expect(errors).toEqual([]);
 });
 
 test('R8 diagnostic commands and tables scroll inside mobile panels across all designs',async({page})=>{
@@ -1674,13 +1696,17 @@ test('Monitoring exposes eleven canonical dashboards using only the shared recov
   await expect(page.locator('[data-monitoring-panel=assurance]')).toContainText('Release readinessready');
   const newRequests = observed.slice(before).filter(item => !item.endsWith('/api/v1/sync/stream'));
   const allowed=['GET /api/v1/sync/snapshot','GET /api/v1/metrics/timeseries','GET /api/v1/navigation/counts','GET /api/v1/notifications','POST /api/v1/communications/browser-heartbeat'];
-  expect(newRequests.filter(item=>!allowed.includes(item))).toEqual([]);
+  // Friendly node labels use the shared, cached client directory.
+  const directoryReads=newRequests.filter(item=>item==='GET /api/v1/client-directory');
+  expect(directoryReads.length).toBeLessThanOrEqual(1);
+  expect(newRequests.filter(item=>item!=='GET /api/v1/client-directory'&&!allowed.includes(item))).toEqual([]);
 });
 
 test('diagnostics span the dashboard grid and remain usable at narrow widths', async ({ page }) => {
   await mockController(page);
   await login(page);
   const diagnostics=page.locator('.diagnostic-panel').last();
+  await expect(diagnostics).toBeVisible();
   const desktop=await diagnostics.boundingBox();
   expect(desktop?.width).toBeGreaterThan(700);
   await page.setViewportSize({width:390,height:844});
@@ -2634,6 +2660,61 @@ test('streams render live per-node rates and file processing timings', async ({ 
   await expect(page.getByRole('heading', { name: 'Canonical throughput and latency' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Per-source processing and freshness' })).toBeVisible();
   await expect(page.locator('#page')).toContainText('parser latency exceeded warning threshold');
+});
+
+test('Live Streams searches and pages all 12000 paths while applying fleet deltas',async({page})=>{
+  await mockController(page);
+  const sources=Array.from({length:12000},(_,i)=>({
+    node_id:'client-'+String(Math.floor(i/10)).padStart(4,'0'),
+    source:'/var/log/nli/input/mail-'+i%10+'.log',
+    freshness:'live',phase:'tailing',read_lines:10,normalized:10,quarantined:0,
+    errors:0,read_lines_per_second:10,normalized_per_second:10
+  }));
+  const aggregate={read_lines_per_second:120000,normalized_per_second:120000};
+  const snapshot={schema_version:'nli.sync.v1',revision:41,generated_at:new Date().toISOString(),sources,aggregate,
+    diagnostics:{tracked_sources:12000,live:12000,issues:[]},subsystems:{nhle:{source_count:12000,active_nodes:1200}}};
+  await page.route('**/api/v1/sync/snapshot*',route=>route.fulfill({json:snapshot}));
+  await page.addInitScript(()=>{
+    window.EventSource=class extends EventTarget{
+      constructor(){super();window.fleetStream=this;setTimeout(()=>this.onopen?.(),0);}
+      close(){}
+    };
+  });
+  await login(page);
+  const openStart=Date.now();
+  await page.getByTestId('nav-streams').click();
+  await expect(page.locator('#stream-count')).toHaveText('12,000 sources · 1,200 reporting clients');
+  const rows=page.locator('#stream-live-table tbody tr');
+  await expect(rows).toHaveCount(50);
+  const openMS=Date.now()-openStart;
+  await page.getByRole('button',{name:'Next sources'}).click();
+  await expect(rows.first()).toContainText('client-0005');
+  await page.getByRole('button',{name:'Previous sources'}).click();
+  await expect(rows.first()).toContainText('client-0000');
+  const search=page.getByRole('searchbox',{name:'Search client or file path'});
+  const searchStart=Date.now();
+  await search.fill('CLIENT-1199');
+  await expect(rows).toHaveCount(10);
+  await expect(rows.last()).toContainText('mail-9.log');
+  const searchMS=Date.now()-searchStart;
+  await search.fill('mail-9.log');
+  await expect(page.locator('#stream-range')).toHaveText('1–50 of 1,200 matching sources');
+  await search.fill('client-1199');
+  const deltaStart=Date.now();
+  await page.evaluate(delta=>window.fleetStream.dispatchEvent(new MessageEvent('sync_delta',{data:JSON.stringify(delta)})),
+    {schema_version:snapshot.schema_version,revision:42,aggregate,source:{...sources.at(-1),
+      exact_counts:{read_lines:'9007199254740993',normalized:'9007199254740992',quarantined:'1',errors:'0'}}});
+  const formattedCount = await page.evaluate(() => BigInt('9007199254740993').toLocaleString());
+  await expect(rows.last().locator('td').nth(4)).toHaveText(`${formattedCount} / ${formattedCount}`);
+  const deltaMS=Date.now()-deltaStart;
+  await expect(search).toBeFocused();
+  await search.fill('no-such-file');
+  await expect(page.locator('#stream-range')).toHaveText('No matching sources');
+  await expect(page.getByRole('button',{name:'Next sources'})).toBeDisabled();
+  await search.fill('');
+  await expect(rows).toHaveCount(50);
+  await expect(page.locator('#stream-range')).toHaveText('1–50 of 12,000 matching sources');
+  console.log(JSON.stringify({sourceCount:12000,clients:1200,pageSize:50,openMS,searchMS,deltaMS}));
 });
 
 test('operations reuses canonical sync and only fetches one aggregate history series', async ({ page }) => {
@@ -3829,6 +3910,31 @@ test('R11 terminal explains shared Webapp reauthentication and keeps wrong passw
  await expect(page.getByLabel('NLI login password',{exact:true})).toHaveValue('');
  await expect(page.locator('.toast.error')).toHaveCount(0);
  await expect(page.locator('#terminal-keyboard')).toBeDisabled();
+});
+
+test('terminal connection diagnostics use the reported cause and retain the request ID',async({page})=>{
+ await mockController(page);await mockTerminal(page);
+ let failure;
+ await page.route('**/api/v1/terminal/sessions',route=>route.fulfill({status:failure[0],json:{error:failure[1],request_id:'terminal-check'}}));
+ await login(page);await prepareTerminal(page);
+ const status=page.locator('#terminal-status'),password=page.getByLabel('NLI login password',{exact:true});
+ const cases=[
+  [502,'dial tcp: connect: connection refused','endpoint refused the connection'],
+  [502,'x509: certificate signed by unknown authority','TLS certificate verification failed'],
+  [502,'remote error: tls: unknown certificate','remote peer rejected the certificate'],
+  [503,'local terminal broker is unavailable','terminal broker service and its local socket'],
+  [409,'terminal capacity reached; close an existing session','session limit has been reached'],
+  [403,'permission denied','permission denied'],
+  [502,'controller is unreachable; check its DNS and certificate','controller is unreachable']
+ ];
+ for(failure of cases){
+  await password.fill('terminal-test-password');
+  await page.getByRole('button',{name:'Connect terminal',exact:true}).click();
+  await expect(status).toContainText(failure[2]);await expect(status).toContainText('Request ID terminal-check');
+  await expect(status).not.toContainText('Password confirmation failed');
+  if(failure[1].startsWith('controller is unreachable'))await expect(status).not.toContainText('TLS certificate verification failed');
+  await expect(page.locator('#terminal-keyboard')).toBeDisabled();
+ }
 });
 
 test('R11 terminal navigation stays responsive while remote close is stalled and late cleanup cannot clear a new session',async({page})=>{

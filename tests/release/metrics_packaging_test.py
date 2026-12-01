@@ -14,6 +14,8 @@ REQUIRED = {
     "README.md",
     "metric-catalog.json",
     "prometheus-scrape.yml",
+    "prometheus-audit-alerts.yml",
+    "grafana-datasources.yml",
     "grafana-dashboard.json",
 }
 
@@ -51,8 +53,8 @@ def validate(root: Path, stage: Path) -> None:
         fail("catalog schema_version must be 1")
     if catalog.get("descriptor_count") != len(controller_descriptors):
         fail("descriptor_count must match the controller catalog descriptor list")
-    if len(controller_descriptors) != 32 or len(client_descriptors) != 15:
-        fail("catalog must contain 32 controller and 15 client descriptors")
+    if len(controller_descriptors) != 39 or len(client_descriptors) != 21:
+        fail("catalog must contain 39 controller and 21 client descriptors")
     if catalog.get("addressable_series_floor") != len([d for d in controller_descriptors if d["group"] == "client"]) * 1000:
         fail("addressable_series_floor must be derived from client descriptor count x 1,000")
     if "not a count of live" not in catalog.get("addressability_explanation", ""):
@@ -65,6 +67,10 @@ def validate(root: Path, stage: Path) -> None:
     except IndexError:
         fail("could not find client /metrics handler")
     actual_client = set(re.findall(r"nli_[a-z0-9_]+", client_section))
+    delivery_source = (root / "internal/agent/delivery_metrics.go").read_text(encoding="utf-8")
+    destinations = re.findall(r'\{"([a-z]+)", &metrics\.', delivery_source)
+    suffixes = re.findall(r'nli_%s_([a-z_]+)', delivery_source)
+    actual_client.update(f"nli_{dest}_{suffix}" for dest in destinations for suffix in suffixes)
     catalog_client = {item["name"] for item in client_descriptors}
     if actual_client != catalog_client:
         fail(f"client catalog differs from /metrics source: missing={sorted(actual_client-catalog_client)} extra={sorted(catalog_client-actual_client)}")

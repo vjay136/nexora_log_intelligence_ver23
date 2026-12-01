@@ -12,10 +12,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,40 +30,43 @@ const maxOutputRecordBytes = 2 << 20
 const fiveGiB = int64(5) << 30
 
 type report struct {
-	GeneratedAtUTC       time.Time `json:"generated_at_utc"`
-	HostOS               string    `json:"host_os"`
-	HostArch             string    `json:"host_arch"`
-	LogicalCPUs          int       `json:"logical_cpus"`
-	GoMaxProcs           int       `json:"go_max_procs"`
-	RequestedInputGiB    float64   `json:"requested_input_gib"`
-	InputFiles           int       `json:"input_files"`
-	SourceWorkers        int       `json:"source_workers"`
-	InputBytes           int64     `json:"input_bytes"`
-	InputRecords         int64     `json:"input_records"`
-	OutputBytes          int64     `json:"output_bytes"`
-	OutputRecords        int64     `json:"output_records"`
-	InvalidOutputRecords int64     `json:"invalid_output_records"`
-	OversizedOutputLines int64     `json:"oversized_output_lines"`
-	QuarantineRecords    int64     `json:"quarantine_records"`
-	InvalidQuarantine    int64     `json:"invalid_quarantine_records"`
-	OversizedQuarantine  int64     `json:"oversized_quarantine_records"`
-	CheckpointedFiles    int       `json:"checkpointed_files"`
-	CheckpointedBytes    int64     `json:"checkpointed_input_bytes"`
-	CheckpointedRecords  int64     `json:"checkpointed_input_records"`
-	GenerationSeconds    float64   `json:"generation_seconds"`
-	ProcessingSeconds    float64   `json:"processing_seconds"`
-	ValidationSeconds    float64   `json:"validation_seconds"`
-	InputMiBPerSecond    float64   `json:"input_mib_per_second"`
-	RecordsPerSecond     float64   `json:"records_per_second"`
-	TargetSeconds        float64   `json:"target_seconds"`
-	AccountingPassed     bool      `json:"accounting_passed"`
-	CheckpointPassed     bool      `json:"checkpoint_passed"`
-	CheckpointError      string    `json:"checkpoint_error,omitempty"`
-	TargetMetOnThisHost  bool      `json:"target_met_on_this_host"`
-	ParserPackSource     string    `json:"parser_pack_source_directory"`
-	ParserPackDirectory  string    `json:"parser_pack_directory_used"`
-	DurableFileOutput    bool      `json:"durable_file_output"`
-	Scope                string    `json:"scope"`
+	GeneratedAtUTC       time.Time      `json:"generated_at_utc"`
+	HostOS               string         `json:"host_os"`
+	HostArch             string         `json:"host_arch"`
+	LogicalCPUs          int            `json:"logical_cpus"`
+	GoMaxProcs           int            `json:"go_max_procs"`
+	RequestedInputGiB    float64        `json:"requested_input_gib"`
+	InputFiles           int            `json:"input_files"`
+	SourceWorkers        int            `json:"source_workers"`
+	InputBytes           int64          `json:"input_bytes"`
+	InputRecords         int64          `json:"input_records"`
+	OutputBytes          int64          `json:"output_bytes"`
+	OutputRecords        int64          `json:"output_records"`
+	InvalidOutputRecords int64          `json:"invalid_output_records"`
+	OversizedOutputLines int64          `json:"oversized_output_lines"`
+	QuarantineRecords    int64          `json:"quarantine_records"`
+	InvalidQuarantine    int64          `json:"invalid_quarantine_records"`
+	OversizedQuarantine  int64          `json:"oversized_quarantine_records"`
+	CheckpointedFiles    int            `json:"checkpointed_files"`
+	CheckpointedBytes    int64          `json:"checkpointed_input_bytes"`
+	CheckpointedRecords  int64          `json:"checkpointed_input_records"`
+	GenerationSeconds    float64        `json:"generation_seconds"`
+	ProcessingSeconds    float64        `json:"processing_seconds"`
+	ValidationSeconds    float64        `json:"validation_seconds"`
+	InputMiBPerSecond    float64        `json:"input_mib_per_second"`
+	RecordsPerSecond     float64        `json:"records_per_second"`
+	TargetSeconds        float64        `json:"target_seconds"`
+	Reconciliation       reconciliation `json:"reconciliation"`
+	MinimumRecordsPerSec int            `json:"minimum_records_per_second,omitempty"`
+	RateGatePassed       *bool          `json:"rate_gate_passed,omitempty"`
+	AccountingPassed     bool           `json:"accounting_passed"`
+	CheckpointPassed     bool           `json:"checkpoint_passed"`
+	CheckpointError      string         `json:"checkpoint_error,omitempty"`
+	TargetMetOnThisHost  bool           `json:"target_met_on_this_host"`
+	ParserPackSource     string         `json:"parser_pack_source_directory"`
+	ParserPackDirectory  string         `json:"parser_pack_directory_used"`
+	DurableFileOutput    bool           `json:"durable_file_output"`
+	Scope                string         `json:"scope"`
 }
 
 type generatedInput struct {
@@ -76,13 +81,19 @@ type savedCursor struct {
 }
 
 func main() {
+	os.Exit(qualify())
+}
+
+func qualify() int {
 	var gib float64
 	var lineBytes, sources, workers int
+	var minRate int
 	var workDir, reportPath, parserDir, cpuProfilePath string
 	var keep bool
 	flag.Float64Var(&gib, "gib", 5, "minimum aggregate generated input size in GiB")
 	flag.IntVar(&lineBytes, "line-bytes", 4096, "approximate JSON input record size")
 	flag.IntVar(&sources, "sources", 4, "number of independent generated input files (1..64)")
+	flag.IntVar(&minRate, "min-records-per-second", 0, "fail if measured per-host throughput misses this rate (0 disables the rate gate)")
 	flag.IntVar(&workers, "source-workers", 0, "production agent source workers; 0 selects its CPU-based default")
 	flag.StringVar(&workDir, "work-dir", "", "work directory; defaults to a temporary directory")
 	flag.StringVar(&reportPath, "report", "THROUGHPUT_5G.json", "JSON report path")
@@ -90,8 +101,11 @@ func main() {
 	flag.StringVar(&cpuProfilePath, "cpu-profile", "", "optional CPU profile path for qualification diagnostics")
 	flag.BoolVar(&keep, "keep", false, "retain temporary work directory and generated files")
 	flag.Parse()
+	if minRate < 0 {
+		fatalf("min-records-per-second must be nonnegative")
+	}
 
-	if gib <= 0 || gib > 100 || lineBytes < 256 || lineBytes > maxGeneratedLineBytes || sources < 1 || sources > 64 || workers < 0 || workers > 64 {
+	if math.IsNaN(gib) || gib <= 0 || gib > 100 || lineBytes < 256 || lineBytes > maxGeneratedLineBytes || sources < 1 || sources > 64 || workers < 0 || workers > 64 {
 		fatalf("gib must be >0 and <=100, line-bytes 256..1048576, sources 1..64, and source-workers 0..64")
 	}
 	absParserDir, err := filepath.Abs(parserDir)
@@ -124,7 +138,7 @@ func main() {
 		filesLeft := int64(sources - i)
 		share := (remaining + filesLeft - 1) / filesLeft
 		path := filepath.Join(workDir, fmt.Sprintf("input-%03d.jsonl", i+1))
-		written, records, genErr := generateInput(path, share, lineBytes)
+		written, records, genErr := generateInput(path, share, lineBytes, recordTotal)
 		if genErr != nil {
 			fatalf("generate input %s: %v", path, genErr)
 		}
@@ -160,9 +174,10 @@ func main() {
 	if workers > sources {
 		workers = sources
 	}
+	quarantinePath := filepath.Join(stateDir, "quarantine", "records.jsonl")
 	config := agent.Config{
 		Version: 2, Inputs: inputs, StateDir: stateDir, ParserPackDir: privateParserDir,
-		Outputs:          []output.Config{{Type: "file", Path: outputPath, Routes: []string{"normal", "warning"}}},
+		Outputs:          []output.Config{{Type: "file", Path: outputPath, Routes: []string{"normal", "warning"}}, {Type: "file", Path: quarantinePath, Routes: []string{"quarantine", "unknown"}}},
 		TelemetryOutputs: []output.Config{{Type: "discard", Routes: []string{"telemetry"}}},
 		PollMS:           50, SourceWorkers: workers,
 	}
@@ -188,12 +203,12 @@ func main() {
 	processingDuration := time.Since(processingStart)
 
 	validationStart := time.Now()
-	outputBytes, outputRecords, invalid, oversized, err := validateJSONL(outputPath, maxOutputRecordBytes)
+	verifier := newVerifier(recordTotal, lineBytes)
+	outputBytes, outputRecords, invalid, oversized, err := validateJSONL(outputPath, maxOutputRecordBytes, verifier.observe)
 	if err != nil {
 		fatalf("validate output: %v", err)
 	}
-	quarantinePath := filepath.Join(stateDir, "quarantine", "records.jsonl")
-	_, quarantineRecords, quarantineInvalid, quarantineOversized, err := validateJSONL(quarantinePath, maxOutputRecordBytes)
+	_, quarantineRecords, quarantineInvalid, quarantineOversized, err := validateQuarantine(quarantinePath)
 	if err != nil {
 		fatalf("validate quarantine output: %v", err)
 	}
@@ -218,12 +233,18 @@ func main() {
 		result.InputMiBPerSecond = float64(inputTotal) / (1024 * 1024) / seconds
 		result.RecordsPerSecond = float64(recordTotal) / seconds
 	}
-	result.AccountingPassed = inputTotal >= targetBytes && recordTotal == outputRecords+quarantineRecords && invalid == 0 && oversized == 0 && quarantineInvalid == 0 && quarantineOversized == 0 && quarantineRecords == 0
+	result.Reconciliation = verifier.summary
+	result.AccountingPassed = verifier.summary.passed() && inputTotal >= targetBytes && recordTotal == outputRecords+quarantineRecords && invalid == 0 && oversized == 0 && quarantineInvalid == 0 && quarantineOversized == 0 && quarantineRecords == 0
 	result.CheckpointPassed = checkpointErr == nil && checkpointFiles == len(inputPaths) && checkpointBytes == inputTotal && checkpointRecords == recordTotal
 	if checkpointErr != nil {
 		result.CheckpointError = checkpointErr.Error()
 	}
 	result.TargetMetOnThisHost = result.AccountingPassed && result.CheckpointPassed && inputTotal >= fiveGiB && seconds <= result.TargetSeconds
+	if minRate > 0 {
+		passed := result.AccountingPassed && result.CheckpointPassed && result.RecordsPerSecond >= float64(minRate)
+		result.MinimumRecordsPerSec = minRate
+		result.RateGatePassed = &passed
+	}
 
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -236,26 +257,26 @@ func main() {
 		inputTotal, recordTotal, outputBytes, outputRecords, quarantineRecords, workers,
 		processingDuration.Round(time.Millisecond), result.InputMiBPerSecond,
 		result.AccountingPassed, result.CheckpointPassed, result.TargetMetOnThisHost, reportPath)
-	if !result.AccountingPassed || !result.CheckpointPassed {
-		os.Exit(1)
+	if !result.AccountingPassed || !result.CheckpointPassed || (result.RateGatePassed != nil && !*result.RateGatePassed) {
+		return 1
 	}
+	return 0
 }
 
-func generateInput(path string, target int64, approximateLineBytes int) (int64, int64, error) {
+func generateInput(path string, target int64, approximateLineBytes int, firstID int64) (int64, int64, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return 0, 0, err
 	}
 	writer := bufio.NewWriterSize(file, 4<<20)
-	fixed := `{"timestamp":"2026-10-14T00:00:00Z","service":"bench","hostname":"nli-throughput","level":"INFO","message":"`
-	suffix := `"}` + "\n"
-	padding := approximateLineBytes - len(fixed) - len(suffix)
-	if padding < 1 {
-		padding = 1
-	}
-	line := []byte(fixed + strings.Repeat("x", padding) + suffix)
+	line := []byte(inputPrefix + strings.Repeat("0", idWidth) + strings.Repeat("x", paddingSize(approximateLineBytes)) + "\"}\n")
 	var bytesWritten, records int64
 	for bytesWritten < target {
+		id := firstID + records
+		for i := len(inputPrefix) + idWidth - 1; i >= len(inputPrefix); i-- {
+			line[i] = byte('0' + id%10)
+			id /= 10
+		}
 		n, writeErr := writer.Write(line)
 		bytesWritten += int64(n)
 		if n > 0 {
@@ -322,8 +343,75 @@ func copyParserPacks(source, destination string) error {
 	return nil
 }
 
+const inputPrefix = `{"timestamp":"2026-10-14T00:00:00Z","service":"bench","hostname":"nli-throughput","level":"INFO","message":"`
+const idWidth = 10
+
+func paddingSize(lineBytes int) int {
+	return lineBytes - len(inputPrefix) - idWidth - len("\"}\n")
+}
+
+type reconciliation struct {
+	Missing    int64 `json:"missing_ids"`
+	Duplicate  int64 `json:"duplicate_ids"`
+	Unexpected int64 `json:"unexpected_ids"`
+	Mismatched int64 `json:"payload_mismatches"`
+}
+
+func (r reconciliation) passed() bool {
+	return r.Missing == 0 && r.Duplicate == 0 && r.Unexpected == 0 && r.Mismatched == 0
+}
+
+type verifier struct {
+	total   int64
+	seen    []byte
+	padding string
+	summary reconciliation
+}
+
+func newVerifier(total int64, lineBytes int) *verifier {
+	// The 100 GiB and 256-byte CLI limits cap this bitmap at about 50 MiB.
+	return &verifier{total: total, seen: make([]byte, (total+7)/8), padding: strings.Repeat("x", paddingSize(lineBytes)), summary: reconciliation{Missing: total}}
+}
+
+func (v *verifier) observe(line []byte) {
+	var record map[string]string
+	if err := json.Unmarshal(line, &record); err != nil {
+		v.summary.Mismatched++
+		return
+	}
+	message := record["message"]
+	if len(message) < idWidth {
+		v.summary.Unexpected++
+		return
+	}
+	id, err := strconv.ParseUint(message[:idWidth], 10, 64)
+	if err != nil || id >= uint64(v.total) {
+		v.summary.Unexpected++
+		return
+	}
+	mask := byte(1) << (id % 8)
+	if v.seen[id/8]&mask != 0 {
+		v.summary.Duplicate++
+	} else {
+		v.seen[id/8] |= mask
+		v.summary.Missing--
+	}
+	if len(record) != 5 || record["timestamp"] != "2026-10-14T00:00:00Z" || record["service"] != "bench" || record["hostname"] != "nli-throughput" || record["level"] != "INFO" || message[idWidth:] != v.padding {
+		v.summary.Mismatched++
+	}
+}
+
+// The production file sink creates its destination on the first routed record.
+func validateQuarantine(path string) (int64, int64, int64, int64, error) {
+	b, r, i, o, err := validateJSONL(path, maxOutputRecordBytes, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, 0, 0, nil
+	}
+	return b, r, i, o, err
+}
+
 // validateJSONL caps memory even if an output line violates the expected bound.
-func validateJSONL(path string, maxLineBytes int) (bytesRead, records, invalid, oversized int64, err error) {
+func validateJSONL(path string, maxLineBytes int, observe func([]byte)) (bytesRead, records, invalid, oversized int64, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, 0, 0, 0, err
@@ -352,6 +440,8 @@ func validateJSONL(path string, maxLineBytes int) (bytesRead, records, invalid, 
 			records++
 			if tooLarge || !json.Valid(bytes.TrimSpace(line)) {
 				invalid++
+			} else if observe != nil {
+				observe(line)
 			}
 			line = line[:0]
 			tooLarge = false

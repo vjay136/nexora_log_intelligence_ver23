@@ -41,8 +41,14 @@ func TestVerifiedTerminalNodesBehindSameNATKeepIndependentBudgets(t *testing.T) 
 			t.Fatal("terminal traffic consumed ordinary heartbeat budget", code)
 		}
 	}
-	if code := request("/api/v1/health", "", ""); code != 429 {
-		t.Fatal("ordinary IP budget changed", code)
+	if code := request("/api/v1/node/heartbeat", "node-a", "token-a"); code != 429 {
+		t.Fatal("fleet node budget missing", code)
+	}
+	if code := request("/api/v1/node/heartbeat", "node-b", "token-b"); code != 200 {
+		t.Fatal("fleet budgets overlap across enrolled identities", code)
+	}
+	if code := request("/api/v1/health", "", ""); code != 200 {
+		t.Fatal("fleet traffic exhausted ordinary IP budget", code)
 	}
 }
 

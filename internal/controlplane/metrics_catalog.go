@@ -29,6 +29,13 @@ type metricCatalog struct {
 }
 
 var controllerMetricDescriptors = []MetricDescriptor{
+	{Name: "nli_controller_audit_disk_available_bytes", Group: "controller", Type: "gauge", Help: "Filesystem bytes available to the controller process.", Unit: "bytes", Source: "audit archive"},
+	{Name: "nli_controller_audit_disk_total_bytes", Group: "controller", Type: "gauge", Help: "Total bytes on the audit filesystem.", Unit: "bytes", Source: "audit archive"},
+	{Name: "nli_controller_audit_disk_pressure", Group: "controller", Type: "gauge", Help: "Audit filesystem pressure level, 0 healthy, 1 warning, 2 critical.", Unit: "level", Source: "audit archive"},
+	{Name: "nli_controller_audit_archive_bytes", Group: "controller", Type: "gauge", Help: "Total compressed bytes in audit archives.", Unit: "bytes", Source: "audit archive"},
+	{Name: "nli_controller_audit_archive_segments", Group: "controller", Type: "gauge", Help: "Completed compressed audit segments.", Unit: "segments", Source: "audit archive"},
+	{Name: "nli_controller_audit_archive_errors", Group: "controller", Type: "gauge", Help: "One while audit archival reports an error.", Unit: "boolean", Source: "audit archive"},
+	{Name: "nli_controller_audit_chain_verified", Group: "controller", Type: "gauge", Help: "One when the most recent full audit verification succeeded.", Unit: "boolean", Source: "audit archive"},
 	{Name: "nli_controller_cpu_cores", Group: "controller", Type: "gauge", Help: "Logical CPUs available to the controller process.", Unit: "cores", Source: "runtime.NumCPU"},
 	{Name: "nli_controller_memory_alloc_bytes", Group: "controller", Type: "gauge", Help: "Bytes allocated and currently in use by the Go heap.", Unit: "bytes", Source: "runtime.MemStats.Alloc"},
 	{Name: "nli_controller_memory_sys_bytes", Group: "controller", Type: "gauge", Help: "Bytes obtained from the operating system by the Go runtime.", Unit: "bytes", Source: "runtime.MemStats.Sys"},
@@ -92,33 +99,51 @@ func (s *Server) handleOpenMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
-	emit := func(name string, value float64, labels ...string) {
-		fmt.Fprint(w, name, formatLabels(labels), " ", strconv.FormatFloat(value, 'g', -1, 64))
+	emit := func(name string, value float64, labels string) {
+		fmt.Fprint(w, name, labels, " ", strconv.FormatFloat(value, 'g', -1, 64))
 		fmt.Fprintln(w)
 	}
-	emitUint := func(name string, value uint64, labels ...string) {
-		fmt.Fprint(w, name, formatLabels(labels), " ", strconv.FormatUint(value, 10))
+	emitUint := func(name string, value uint64, labels string) {
+		fmt.Fprint(w, name, labels, " ", strconv.FormatUint(value, 10))
 		fmt.Fprintln(w)
 	}
-	emit("nli_controller_cpu_cores", float64(runtime.NumCPU()))
-	emit("nli_controller_memory_alloc_bytes", float64(memory.Alloc))
-	emit("nli_controller_memory_sys_bytes", float64(memory.Sys))
-	emit("nli_controller_goroutines", float64(runtime.NumGoroutine()))
-	emit("nli_controller_gc_pause_seconds_total", float64(memory.PauseTotalNs)/float64(time.Second))
-	emit("nli_controller_gc_cycles_total", float64(memory.NumGC))
-	emit("nli_controller_uptime_seconds", time.Since(s.startedAt).Seconds())
+	archive := s.audit.Status()
+	if archive.DiskTotalBytes > 0 {
+		emitUint("nli_controller_audit_disk_available_bytes", archive.DiskAvailableBytes, "")
+		emitUint("nli_controller_audit_disk_total_bytes", archive.DiskTotalBytes, "")
+		pressure := map[string]float64{"warning": 1, "critical": 2}
+		emit("nli_controller_audit_disk_pressure", pressure[archive.DiskStatus], "")
+	}
+	emit("nli_controller_audit_archive_bytes", float64(archive.ArchivedBytes), "")
+	emit("nli_controller_audit_archive_segments", float64(archive.ArchivedSegments), "")
+	archiveError, verified := 0., 1.
+	if archive.ArchiveError != "" || archive.WriteError != "" {
+		archiveError = 1
+	}
+	if archive.VerificationError != "" || archive.VerifiedAt.IsZero() {
+		verified = 0
+	}
+	emit("nli_controller_audit_archive_errors", archiveError, "")
+	emit("nli_controller_audit_chain_verified", verified, "")
+	emit("nli_controller_cpu_cores", float64(runtime.NumCPU()), "")
+	emit("nli_controller_memory_alloc_bytes", float64(memory.Alloc), "")
+	emit("nli_controller_memory_sys_bytes", float64(memory.Sys), "")
+	emit("nli_controller_goroutines", float64(runtime.NumGoroutine()), "")
+	emit("nli_controller_gc_pause_seconds_total", float64(memory.PauseTotalNs)/float64(time.Second), "")
+	emit("nli_controller_gc_cycles_total", float64(memory.NumGC), "")
+	emit("nli_controller_uptime_seconds", time.Since(s.startedAt).Seconds(), "")
 	nodes := s.fleet.All()
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 	for _, node := range nodes {
 		if node.Metrics == nil {
 			continue
 		}
-		labels := []string{"node_id", node.ID, "hostname", node.Hostname}
-		emit("nli_client_parse_latency_ms", node.Metrics.ParseLatencyMs, labels...)
+		labels := formatLabels([]string{"node_id", node.ID, "hostname", node.Hostname})
+		emit("nli_client_parse_latency_ms", node.Metrics.ParseLatencyMs, labels)
 		if node.Metrics.HostMetricsAvailable {
 			values := map[string]float64{"nli_client_cpu_percent": node.Metrics.CPUPercent, "nli_client_memory_bytes": float64(node.Metrics.MemoryBytes), "nli_client_memory_percent": node.Metrics.MemoryPercent, "nli_client_load_1m": node.Metrics.Load1, "nli_client_load_5m": node.Metrics.Load5, "nli_client_load_15m": node.Metrics.Load15}
 			for name, value := range values {
-				emit(name, value, labels...)
+				emit(name, value, labels)
 			}
 		}
 	}
@@ -130,30 +155,31 @@ func (s *Server) handleOpenMetrics(w http.ResponseWriter, r *http.Request) {
 		return files[i].NodeID < files[j].NodeID
 	})
 	for _, file := range files {
-		labels := []string{"node_id", file.NodeID, "source", file.Source}
-		phaseLabels := append(append([]string{}, labels...), "phase", file.Phase)
-		emit("nli_stream_read_lines_per_second", file.ReadLinesPerSecond, phaseLabels...)
-		emit("nli_stream_normalized_per_second", file.NormalizedPerSecond, phaseLabels...)
-		emit("nli_stream_quarantined_per_second", file.QuarantinedPerSecond, phaseLabels...)
-		emit("nli_stream_validation_attempts_per_second", file.ValidationAttemptsPerSecond, phaseLabels...)
-		emit("nli_stream_validation_passed_per_second", file.ValidationPassedPerSecond, phaseLabels...)
-		emit("nli_stream_validation_failed_per_second", file.ValidationFailedPerSecond, phaseLabels...)
-		emit("nli_stream_bytes_per_second", file.BytesPerSecond, phaseLabels...)
-		emitUint("nli_stream_read_lines_total", file.ReadLines, labels...)
-		emitUint("nli_stream_normalized_total", file.Normalized, labels...)
-		emitUint("nli_stream_quarantined_total", file.Quarantined, labels...)
-		emitUint("nli_stream_validation_attempts_total", file.ValidationAttempts, labels...)
-		emitUint("nli_stream_validation_passed_total", file.ValidationPassed, labels...)
-		emitUint("nli_stream_validation_failed_total", file.ValidationFailed, labels...)
-		emitUint("nli_stream_errors_total", file.Errors, labels...)
-		emit("nli_stream_queue_depth", float64(file.QueueDepth), labels...)
-		emit("nli_stream_queue_capacity", float64(file.QueueCapacity), labels...)
-		emit("nli_stream_source_workers", float64(file.SourceWorkers), labels...)
+		sourceLabels := []string{"node_id", file.NodeID, "source", file.Source}
+		labels := formatLabels(sourceLabels)
+		phaseLabels := formatLabels(append(sourceLabels, "phase", file.Phase))
+		emit("nli_stream_read_lines_per_second", file.ReadLinesPerSecond, phaseLabels)
+		emit("nli_stream_normalized_per_second", file.NormalizedPerSecond, phaseLabels)
+		emit("nli_stream_quarantined_per_second", file.QuarantinedPerSecond, phaseLabels)
+		emit("nli_stream_validation_attempts_per_second", file.ValidationAttemptsPerSecond, phaseLabels)
+		emit("nli_stream_validation_passed_per_second", file.ValidationPassedPerSecond, phaseLabels)
+		emit("nli_stream_validation_failed_per_second", file.ValidationFailedPerSecond, phaseLabels)
+		emit("nli_stream_bytes_per_second", file.BytesPerSecond, phaseLabels)
+		emitUint("nli_stream_read_lines_total", file.ReadLines, labels)
+		emitUint("nli_stream_normalized_total", file.Normalized, labels)
+		emitUint("nli_stream_quarantined_total", file.Quarantined, labels)
+		emitUint("nli_stream_validation_attempts_total", file.ValidationAttempts, labels)
+		emitUint("nli_stream_validation_passed_total", file.ValidationPassed, labels)
+		emitUint("nli_stream_validation_failed_total", file.ValidationFailed, labels)
+		emitUint("nli_stream_errors_total", file.Errors, labels)
+		emit("nli_stream_queue_depth", float64(file.QueueDepth), labels)
+		emit("nli_stream_queue_capacity", float64(file.QueueCapacity), labels)
+		emit("nli_stream_source_workers", float64(file.SourceWorkers), labels)
 		backpressure := 0.0
 		if file.Backpressure {
 			backpressure = 1
 		}
-		emit("nli_stream_backpressure", backpressure, labels...)
+		emit("nli_stream_backpressure", backpressure, labels)
 	}
 	fmt.Fprintln(w, "# EOF")
 }

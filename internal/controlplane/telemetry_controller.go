@@ -28,6 +28,7 @@ type TelemetryController struct{ store *eventstore.Store }
 type StreamHub struct {
 	mu                                                          sync.Mutex
 	next                                                        uint64
+	orderedSources                                              []string // sorted node/source keys, shared by snapshots and full-batch removal
 	latest                                                      map[string]telemetry.StreamFileTelemetry
 	subs                                                        map[uint64]chan telemetry.StreamFileTelemetry
 	max                                                         int
@@ -48,9 +49,10 @@ type StreamHub struct {
 }
 
 type syncNodeState struct {
-	Generation string
-	Sequence   uint64
-	LastSeen   time.Time
+	Generation            string
+	Sequence              uint64
+	LastSeen              time.Time
+	PublicationIntervalMS int64
 }
 
 func NewStreamHub(maxSubscribers int) *StreamHub {
@@ -66,9 +68,7 @@ func (h *StreamHub) Publish(sample telemetry.StreamFileTelemetry) {
 		sample = h.latest[sample.NodeID+"\x00"+sample.Source]
 		revision := h.revision.Add(1)
 		now := time.Now().UTC()
-		sources := h.snapshotLocked(now)
-		aggregate := h.aggregateFromSourcesLocked(sources)
-		diagnostics := h.diagnosticsLocked(sources)
+		aggregate, diagnostics := h.summaryLocked(now)
 		sample.CanonicalRevision = revision
 		sample.CanonicalAggregate = &aggregate
 		sample.CanonicalDiagnostics = &diagnostics
@@ -99,6 +99,12 @@ func (h *StreamHub) storeLocked(sample telemetry.StreamFileTelemetry) bool {
 		} else if !previous.UpdatedAt.IsZero() && !sample.UpdatedAt.After(previous.UpdatedAt) {
 			return false
 		}
+	}
+	if _, exists := h.latest[key]; !exists {
+		index := sort.SearchStrings(h.orderedSources, key)
+		h.orderedSources = append(h.orderedSources, "")
+		copy(h.orderedSources[index+1:], h.orderedSources[index:])
+		h.orderedSources[index] = key
 	}
 	h.latest[key] = sample
 	return true
@@ -141,6 +147,16 @@ func (h *StreamHub) PublishBatch(batch telemetry.SyncBatch) telemetry.SyncIngest
 			h.recordIssueLocked("out_of_order", "controller_ingestion", "warning", "sync-fabric", batch.NodeID, "", "publication sequence is older than canonical state", fmt.Sprintf("received=%d canonical=%d", batch.Sequence, state.Sequence), now)
 			return telemetry.SyncIngestResult{Status: "out_of_order", Revision: h.revision.Load(), Sequence: batch.Sequence}
 		}
+	}
+	// Preflight the entire change before recording its sequence or removing
+	// any prior sources. This allows the same sequence to retry after capacity
+	// becomes available and prevents an acknowledgement for partial ingestion.
+	if len(h.latest)+len(batch.StreamFiles) > h.maxSources && !h.batchFitsLocked(batch) {
+		h.rejectedBatches++
+		h.recordIssueLocked("source_capacity", "controller_aggregation", "warning", "controller", batch.NodeID, "", "canonical source capacity reached", fmt.Sprintf("capacity=%d", h.maxSources), now)
+		return telemetry.SyncIngestResult{Status: "source_capacity", Revision: h.revision.Load(), Sequence: batch.Sequence}
+	}
+	if seen && state.Generation == batch.ProcessGeneration {
 		if batch.Sequence > state.Sequence+1 {
 			gap := batch.Sequence - state.Sequence - 1
 			h.sequenceGaps += gap
@@ -156,13 +172,25 @@ func (h *StreamHub) PublishBatch(batch telemetry.SyncBatch) telemetry.SyncIngest
 			present[sample.Source] = struct{}{}
 		}
 		prefix := batch.NodeID + "\x00"
-		for key := range h.latest {
-			if strings.HasPrefix(key, prefix) {
-				if _, ok := present[strings.TrimPrefix(key, prefix)]; !ok {
-					delete(h.latest, key)
-					removedSources++
-				}
+		start := sort.SearchStrings(h.orderedSources, prefix)
+		end := start
+		keep := start
+		for end < len(h.orderedSources) && strings.HasPrefix(h.orderedSources[end], prefix) {
+			key := h.orderedSources[end]
+			end++
+			if _, ok := present[strings.TrimPrefix(key, prefix)]; ok {
+				h.orderedSources[keep] = key
+				keep++
+			} else {
+				delete(h.latest, key)
+				removedSources++
 			}
+		}
+		if removedSources > 0 {
+			copy(h.orderedSources[keep:], h.orderedSources[end:])
+			tail := len(h.orderedSources) - removedSources
+			clear(h.orderedSources[tail:])
+			h.orderedSources = h.orderedSources[:tail]
 		}
 	}
 	var observedDelay *float64
@@ -176,10 +204,10 @@ func (h *StreamHub) PublishBatch(batch telemetry.SyncBatch) telemetry.SyncIngest
 			h.recordIssueLocked("clock_skew", "transit_estimate", "info", "sync-fabric", batch.NodeID, "", "wall clocks prevent a trustworthy transit estimate", "delay marked unavailable; local monotonic durations remain valid", now)
 		}
 	}
-	if seen && !state.LastSeen.IsZero() && now.Sub(state.LastSeen) > h.target*2 {
+	if seen && !state.LastSeen.IsZero() && now.Sub(state.LastSeen) > h.cadenceThreshold(h.target*2, state.PublicationIntervalMS) {
 		h.missedFreshnessTargets++
 	}
-	h.nodes[batch.NodeID] = syncNodeState{Generation: batch.ProcessGeneration, Sequence: batch.Sequence, LastSeen: now}
+	h.nodes[batch.NodeID] = syncNodeState{Generation: batch.ProcessGeneration, Sequence: batch.Sequence, LastSeen: now, PublicationIntervalMS: batch.PublicationIntervalMS}
 	processingMS := float64(time.Since(started)) / float64(time.Millisecond)
 	h.processing = appendBounded(h.processing, processingMS, 4096)
 	accepted := make([]telemetry.StreamFileTelemetry, 0, len(batch.StreamFiles))
@@ -221,9 +249,7 @@ func (h *StreamHub) PublishBatch(batch telemetry.SyncBatch) telemetry.SyncIngest
 	}
 	h.acceptedBatches++
 	revision := h.revision.Add(1)
-	sources := h.snapshotLocked(now)
-	aggregate := h.aggregateFromSourcesLocked(sources)
-	diagnostics := h.diagnosticsLocked(sources)
+	aggregate, diagnostics := h.summaryLocked(now)
 	for _, sample := range accepted {
 		sample.CanonicalRevision = revision
 		sample.CanonicalAggregate = &aggregate
@@ -270,46 +296,75 @@ func (h *StreamHub) acceptedBatchSources(batch telemetry.SyncBatch) []telemetry.
 	return out
 }
 
+func (h *StreamHub) batchFitsLocked(batch telemetry.SyncBatch) bool {
+	prefix := batch.NodeID + "\x00"
+	projected := len(h.latest)
+	if batch.FullSnapshot {
+		for i := sort.SearchStrings(h.orderedSources, prefix); i < len(h.orderedSources) && strings.HasPrefix(h.orderedSources[i], prefix); i++ {
+			projected--
+		}
+	}
+	additions := make(map[string]struct{}, len(batch.StreamFiles))
+	for _, sample := range batch.StreamFiles {
+		if _, exists := h.latest[prefix+sample.Source]; batch.FullSnapshot || !exists {
+			additions[sample.Source] = struct{}{}
+		}
+	}
+	return projected+len(additions) <= h.maxSources
+}
+
 func (h *StreamHub) Snapshot() []telemetry.StreamFileTelemetry {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.snapshotLocked(time.Now().UTC())
 }
 
+// Slower enrolled clients declare a bounded publication interval in the sync envelope.
+func (h *StreamHub) cadenceThreshold(base time.Duration, intervalMS int64) time.Duration {
+	targetMS := h.target.Milliseconds()
+	if targetMS < 1 || intervalMS <= targetMS || intervalMS > 60000 {
+		return base
+	}
+	return base * time.Duration(intervalMS) / time.Duration(targetMS)
+}
+
 func (h *StreamHub) snapshotLocked(now time.Time) []telemetry.StreamFileTelemetry {
 	out := make([]telemetry.StreamFileTelemetry, 0, len(h.latest))
-	for _, sample := range h.latest {
-		age := now.Sub(sample.ControllerReceivedAt)
-		if sample.ControllerReceivedAt.IsZero() {
-			age = now.Sub(sample.UpdatedAt)
-		}
-		if age < 0 {
-			age = 0
-		}
+	for _, key := range h.orderedSources {
+		sample := h.latest[key]
+		// The snapshot carries current fleet summaries once at its root.
+		sample.CanonicalAggregate, sample.CanonicalDiagnostics = nil, nil
+		age := sourceAge(now, &sample)
 		sample.FreshnessAgeMS = age.Milliseconds()
-		switch {
-		case age <= h.liveAfter:
-			sample.Freshness = telemetry.FreshnessLive
-			sample.FreshnessReason = "latest update is within the live threshold"
-		case age <= h.delayedAfter:
-			sample.Freshness = telemetry.FreshnessDelayed
-			sample.FreshnessReason = "latest update missed the live threshold"
-		case age <= h.staleAfter:
-			sample.Freshness = telemetry.FreshnessStale
-			sample.FreshnessReason = "latest update exceeded the delayed threshold"
-		default:
-			sample.Freshness = telemetry.FreshnessDisconnected
-			sample.FreshnessReason = "no telemetry arrived before the disconnect threshold"
-		}
+		sample.Freshness, sample.FreshnessReason = h.sourceFreshness(age, sample.PublicationIntervalMS)
 		out = append(out, sample)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].NodeID == out[j].NodeID {
-			return out[i].Source < out[j].Source
-		}
-		return out[i].NodeID < out[j].NodeID
-	})
+
 	return out
+}
+
+func sourceAge(now time.Time, sample *telemetry.StreamFileTelemetry) time.Duration {
+	age := now.Sub(sample.ControllerReceivedAt)
+	if sample.ControllerReceivedAt.IsZero() {
+		age = now.Sub(sample.UpdatedAt)
+	}
+	if age < 0 {
+		age = 0
+	}
+	return age
+}
+
+func (h *StreamHub) sourceFreshness(age time.Duration, intervalMS int64) (string, string) {
+	switch {
+	case age <= h.cadenceThreshold(h.liveAfter, intervalMS):
+		return telemetry.FreshnessLive, "latest update is within the live threshold"
+	case age <= h.cadenceThreshold(h.delayedAfter, intervalMS):
+		return telemetry.FreshnessDelayed, "latest update missed the live threshold"
+	case age <= h.cadenceThreshold(h.staleAfter, intervalMS):
+		return telemetry.FreshnessStale, "latest update exceeded the delayed threshold"
+	default:
+		return telemetry.FreshnessDisconnected, "no telemetry arrived before the disconnect threshold"
+	}
 }
 
 func appendBounded(values []float64, value float64, limit int) []float64 {
@@ -321,20 +376,18 @@ func appendBounded(values []float64, value float64, limit int) []float64 {
 	return values
 }
 
-func percentile(values []float64, pct float64) float64 {
+func percentileSorted(values []float64, pct float64) float64 {
 	if len(values) == 0 {
 		return 0
 	}
-	copyOfValues := append([]float64(nil), values...)
-	sort.Float64s(copyOfValues)
-	index := int(math.Ceil(float64(len(copyOfValues))*pct)) - 1
+	index := int(math.Ceil(float64(len(values))*pct)) - 1
 	if index < 0 {
 		index = 0
 	}
-	if index >= len(copyOfValues) {
-		index = len(copyOfValues) - 1
+	if index >= len(values) {
+		index = len(values) - 1
 	}
-	return copyOfValues[index]
+	return values[index]
 }
 
 func (h *StreamHub) recordIssueLocked(code, stage, severity, component, nodeID, source, reason, evidence string, now time.Time) {
@@ -366,64 +419,94 @@ func (h *StreamHub) CanonicalSnapshot() telemetry.SyncSnapshot {
 	sources := h.snapshotLocked(now)
 	aggregate := h.aggregateFromSourcesLocked(sources)
 	diagnostics := h.diagnosticsLocked(sources)
+	aggregate.PropagationDelaySecondsP95 = diagnostics.ObservedDelayP95MS / 1000
 	return telemetry.SyncSnapshot{SchemaVersion: telemetry.SyncSchemaVersion, Revision: h.revision.Load(), GeneratedAt: now, TargetIntervalMS: h.target.Milliseconds(), Aggregate: aggregate, Sources: sources, Diagnostics: diagnostics}
 }
 
 func (h *StreamHub) aggregateFromSourcesLocked(sources []telemetry.StreamFileTelemetry) telemetry.SyncAggregate {
 	var aggregate telemetry.SyncAggregate
-	var lastSuccess time.Time
-	for _, sample := range sources {
-		aggregate.SourceRecordsReadTotal += sample.ReadLines
-		aggregate.SourceBytesReadTotal += sample.Bytes
-		aggregate.ParserSucceededTotal += sample.Normalized
-		aggregate.NormalizedRecordsTotal += sample.Normalized
-		aggregate.ParserFailedTotal += sample.Quarantined
-		aggregate.QuarantinedRecordsTotal += sample.Quarantined
-		aggregate.ValidationAttemptsTotal += sample.ValidationAttempts
-		aggregate.ValidationPassedTotal += sample.ValidationPassed
-		aggregate.ValidationFailedTotal += sample.ValidationFailed
-		aggregate.QueueDepth += sample.QueueDepth
-		aggregate.ReadLinesPerSecond += sample.ReadLinesPerSecond
-		aggregate.NormalizedPerSecond += sample.NormalizedPerSecond
-		aggregate.QuarantinedPerSecond += sample.QuarantinedPerSecond
-		aggregate.ValidationAttemptsPerSecond += sample.ValidationAttemptsPerSecond
-		aggregate.ValidationPassedPerSecond += sample.ValidationPassedPerSecond
-		aggregate.ValidationFailedPerSecond += sample.ValidationFailedPerSecond
-		aggregate.BytesPerSecond += sample.BytesPerSecond
-		if sample.Backpressure {
-			aggregate.BackpressureSourceCount++
-		}
-		if sample.ControllerReceivedAt.After(lastSuccess) {
-			lastSuccess = sample.ControllerReceivedAt
-		}
+	for i := range sources {
+		addSourceMetrics(&aggregate, &sources[i])
 	}
-	if !lastSuccess.IsZero() {
-		aggregate.TelemetryLastSuccessUnix = lastSuccess.Unix()
-	}
-	aggregate.PropagationDelaySecondsP95 = percentile(h.delays, .95) / 1000
 	return aggregate
 }
 
-func (h *StreamHub) diagnosticsLocked(sources []telemetry.StreamFileTelemetry) telemetry.SyncDiagnostics {
-	var live, delayed, stale, disconnected int
-	for _, sample := range sources {
-		switch sample.Freshness {
-		case telemetry.FreshnessLive:
-			live++
-		case telemetry.FreshnessDelayed:
-			delayed++
-		case telemetry.FreshnessStale:
-			stale++
-		case telemetry.FreshnessDisconnected:
-			disconnected++
-		}
+func addSourceMetrics(aggregate *telemetry.SyncAggregate, sample *telemetry.StreamFileTelemetry) {
+	aggregate.SourceRecordsReadTotal += sample.ReadLines
+	aggregate.SourceBytesReadTotal += sample.Bytes
+	aggregate.ParserSucceededTotal += sample.Normalized
+	aggregate.NormalizedRecordsTotal += sample.Normalized
+	aggregate.ParserFailedTotal += sample.Quarantined
+	aggregate.QuarantinedRecordsTotal += sample.Quarantined
+	aggregate.ValidationAttemptsTotal += sample.ValidationAttempts
+	aggregate.ValidationPassedTotal += sample.ValidationPassed
+	aggregate.ValidationFailedTotal += sample.ValidationFailed
+	aggregate.QueueDepth += sample.QueueDepth
+	aggregate.ReadLinesPerSecond += sample.ReadLinesPerSecond
+	aggregate.NormalizedPerSecond += sample.NormalizedPerSecond
+	aggregate.QuarantinedPerSecond += sample.QuarantinedPerSecond
+	aggregate.ValidationAttemptsPerSecond += sample.ValidationAttemptsPerSecond
+	aggregate.ValidationPassedPerSecond += sample.ValidationPassedPerSecond
+	aggregate.ValidationFailedPerSecond += sample.ValidationFailedPerSecond
+	aggregate.BytesPerSecond += sample.BytesPerSecond
+	if sample.Backpressure {
+		aggregate.BackpressureSourceCount++
 	}
+	if instant := sample.ControllerReceivedAt.Unix(); !sample.ControllerReceivedAt.IsZero() && instant > aggregate.TelemetryLastSuccessUnix {
+		aggregate.TelemetryLastSuccessUnix = instant
+	}
+}
+
+// A delta only needs summary values. Copying a full, sorted fleet snapshot
+// on every ingest needlessly allocates the entire source inventory.
+func (h *StreamHub) summaryLocked(now time.Time) (telemetry.SyncAggregate, telemetry.SyncDiagnostics) {
+	var a telemetry.SyncAggregate
+	var counts sourceFreshnessCounts
+	for _, key := range h.orderedSources {
+		sample := h.latest[key]
+		addSourceMetrics(&a, &sample)
+		state, _ := h.sourceFreshness(sourceAge(now, &sample), sample.PublicationIntervalMS)
+		counts.add(state)
+	}
+	d := h.diagnosticCountsLocked(counts)
+	a.PropagationDelaySecondsP95 = d.ObservedDelayP95MS / 1000
+	return a, d
+}
+
+type sourceFreshnessCounts struct{ live, delayed, stale, disconnected int }
+
+func (c *sourceFreshnessCounts) add(state string) {
+	switch state {
+	case telemetry.FreshnessLive:
+		c.live++
+	case telemetry.FreshnessDelayed:
+		c.delayed++
+	case telemetry.FreshnessStale:
+		c.stale++
+	case telemetry.FreshnessDisconnected:
+		c.disconnected++
+	}
+}
+
+func (h *StreamHub) diagnosticsLocked(sources []telemetry.StreamFileTelemetry) telemetry.SyncDiagnostics {
+	var counts sourceFreshnessCounts
+	for i := range sources {
+		counts.add(sources[i].Freshness)
+	}
+	return h.diagnosticCountsLocked(counts)
+}
+
+func (h *StreamHub) diagnosticCountsLocked(counts sourceFreshnessCounts) telemetry.SyncDiagnostics {
 	issues := make([]telemetry.SyncIssue, 0, len(h.issues))
 	for _, issue := range h.issues {
 		issues = append(issues, issue)
 	}
 	sort.Slice(issues, func(i, j int) bool { return issues[i].LastSeen.After(issues[j].LastSeen) })
-	return telemetry.SyncDiagnostics{TargetIntervalMS: h.target.Milliseconds(), LiveThresholdMS: h.liveAfter.Milliseconds(), DelayedThresholdMS: h.delayedAfter.Milliseconds(), StaleThresholdMS: h.staleAfter.Milliseconds(), Subscribers: len(h.subs), TrackedNodes: len(h.nodes), TrackedSources: len(sources), LiveSources: live, DelayedSources: delayed, StaleSources: stale, DisconnectedSources: disconnected, AcceptedBatches: h.acceptedBatches, DuplicateBatches: h.duplicateBatches, OutOfOrderBatches: h.outOfOrderBatches, SequenceGaps: h.sequenceGaps, Reconnects: h.reconnects, CoalescedUpdates: h.coalescedUpdates, RejectedBatches: h.rejectedBatches, MissedFreshnessTargets: h.missedFreshnessTargets, ClockSkewSamples: h.clockSkewSamples, ObservedDelayP50MS: percentile(h.delays, .50), ObservedDelayP95MS: percentile(h.delays, .95), ObservedDelayP99MS: percentile(h.delays, .99), ControllerP50MS: percentile(h.processing, .50), ControllerP95MS: percentile(h.processing, .95), ControllerP99MS: percentile(h.processing, .99), DelayMeasurement: "Observed delay uses client and controller wall clocks and is unavailable when skew exceeds 30 seconds; controller processing uses a local monotonic clock.", Issues: issues}
+	delays := append([]float64(nil), h.delays...)
+	processing := append([]float64(nil), h.processing...)
+	sort.Float64s(delays)
+	sort.Float64s(processing)
+	return telemetry.SyncDiagnostics{TargetIntervalMS: h.target.Milliseconds(), LiveThresholdMS: h.liveAfter.Milliseconds(), DelayedThresholdMS: h.delayedAfter.Milliseconds(), StaleThresholdMS: h.staleAfter.Milliseconds(), Subscribers: len(h.subs), TrackedNodes: len(h.nodes), TrackedSources: len(h.latest), LiveSources: counts.live, DelayedSources: counts.delayed, StaleSources: counts.stale, DisconnectedSources: counts.disconnected, AcceptedBatches: h.acceptedBatches, DuplicateBatches: h.duplicateBatches, OutOfOrderBatches: h.outOfOrderBatches, SequenceGaps: h.sequenceGaps, Reconnects: h.reconnects, CoalescedUpdates: h.coalescedUpdates, RejectedBatches: h.rejectedBatches, MissedFreshnessTargets: h.missedFreshnessTargets, ClockSkewSamples: h.clockSkewSamples, ObservedDelayP50MS: percentileSorted(delays, .50), ObservedDelayP95MS: percentileSorted(delays, .95), ObservedDelayP99MS: percentileSorted(delays, .99), ControllerP50MS: percentileSorted(processing, .50), ControllerP95MS: percentileSorted(processing, .95), ControllerP99MS: percentileSorted(processing, .99), DelayMeasurement: "Observed delay uses client and controller wall clocks and is unavailable when skew exceeds 30 seconds; controller processing uses a local monotonic clock.", Issues: issues}
 }
 
 func (h *StreamHub) Subscribe() (uint64, <-chan telemetry.StreamFileTelemetry, bool) {

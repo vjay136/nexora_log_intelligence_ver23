@@ -95,6 +95,40 @@ async function login(page) {
 
 test.beforeAll(requireCredentials);
 
+test('every enrolled administrator navigation route and visible inner tab renders', async ({ page }) => {
+  test.setTimeout(240_000);
+  await login(page);
+  const failures = [];
+  page.on('pageerror', error => failures.push(error.message));
+  page.on('response', response => {
+    const path = new URL(response.url()).pathname;
+    if (path.startsWith('/api/v1/') && response.status() >= 500) {
+      failures.push(`${response.status()} ${path}`);
+    }
+  });
+  const ids = await page.locator('#nav [data-testid^="nav-"]').evaluateAll(items => items.map(item => item.dataset.page));
+  expect(ids).toEqual(expect.arrayContaining(['backup-restore', 'node-terminal', 'selective-input', 'output-fields']));
+  const main = page.locator('#page');
+  let innerTabs = 0;
+  for (const id of ids) {
+    await page.getByTestId(`nav-${id}`).click();
+    await expect(main).toHaveAttribute('data-page', id);
+    await expect(main.locator('.loading-state')).toHaveCount(0);
+    await expect(main.locator('.error-state:visible')).toHaveCount(0);
+    await expect(main.locator(':scope > *').first()).toBeVisible();
+    const names = await main.getByRole('tab').allTextContents();
+    for (const name of names) {
+      const tab = main.getByRole('tab', { name: name.trim(), exact: true }).first();
+      await tab.click();
+      await expect(tab).toHaveAttribute('aria-selected', 'true');
+      await expect(main.locator('.error-state:visible')).toHaveCount(0);
+      innerTabs++;
+    }
+  }
+  console.log(`Opened ${ids.length} navigation routes and ${innerTabs} inner tabs`);
+  expect(failures).toEqual([]);
+});
+
 test('Known Key Catalog can save one key without editing JSON or inventing an ID', async ({ page }) => {
   await login(page);
   await page.getByTestId('nav-knownkeys').click();
@@ -318,9 +352,10 @@ test('legacy Assurance regressions: complete valid JSON, traversal, manual reten
   test.setTimeout(90_000);
   await login(page);
   await page.getByTestId('nav-assurance').click();
-  const raw = '20260822 050048557+0200 severrgo001 smtp 230675 0 140347436861184 Note;SieveRuleMsg(2005/1) id=6A291BF5048F23DE:policy=outbound:checkpoint=AUTH:rule=INOUT_action:msg=PolicyMsgInfo:eventType=PolicyMsgInfo:action=disconnect:reason=badpassword:fromhost=11.22.33.44:geo=IL:helo=Site6:auth_ok=false:auth_user=managers999@012.meg.in:auth_fail=6:auth_tries=7:score=0';
+  const golden = JSON.parse(await readFile(new URL('../testdata/migration/smtp-in/smtp-golden.regressions.json', import.meta.url), 'utf8')).cases[0];
+  const raw = golden.input;
   await page.getByTestId('assurance-raw').fill(raw);
-  await page.locator('[name=desired]').fill('{}');
+  await page.locator('[name=desired]').fill(JSON.stringify(golden.expected_payload));
   const runResponsePromise = page.waitForResponse(response =>
     new URL(response.url()).pathname.endsWith('/api/v1/assurance/run') &&
     response.request().method() === 'POST'
@@ -329,23 +364,9 @@ test('legacy Assurance regressions: complete valid JSON, traversal, manual reten
   const runResponse = await runResponsePromise;
   expect(runResponse.status()).toBe(200);
   const runResult = await runResponse.json();
-  expect(JSON.parse(JSON.stringify(runResult.actual))).toMatchObject({
-    date: '20260822',
-    time: '050048557+0200',
-    hostname: 'severrgo001',
-    service: 'smtp',
-    major_pid: '230675',
-    pid_status: 0,
-    minor_pid: '140347436861184',
-    event_type: 'Note',
-    event: 'SieveRuleMsg',
-    code: '2005/1',
-    action: 'disconnect',
-    auth_fail: 6,
-    auth_tries: 7,
-    score: 0,
-  });
-  expect(Object.keys(runResult.actual)).toHaveLength(26);
+  expect(runResult.actual).toEqual(golden.expected_payload);
+  expect(runResult.passed).toBe(true);
+  expect(runResult.counts.differences).toBe(0);
   expect(runResult.trace.some(step => step.stage_type === 'static_layout' && step.outcome === 'success')).toBe(true);
   expect(runResult.trace.some(step => step.stage === 'parser_attempt')).toBe(true);
   expect(runResult.evidence_spans.some(span => span.field === 'date' && span.source_backed)).toBe(true);
@@ -384,6 +405,16 @@ test('legacy Assurance regressions: complete valid JSON, traversal, manual reten
   await page.getByRole('button', { name: 'Purge' }).click();
   expect((await purgeResponsePromise).status()).toBe(200);
   await expect(page.getByText(fixtureName, { exact: true })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Analyse', exact: true }).click();
+  await page.getByTestId('assurance-raw').fill(raw);
+  await page.locator('[name=desired]').fill(JSON.stringify({ ...golden.expected_payload, auth_ok: true }));
+  const mismatchResponse = page.waitForResponse(response =>
+    new URL(response.url()).pathname.endsWith('/api/v1/assurance/run') && response.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Run assurance' }).click();
+  const mismatch = await (await mismatchResponse).json();
+  expect(mismatch.actual).toEqual(golden.expected_payload);
+  expect(mismatch.passed).toBe(false);
+  expect(mismatch.counts.differences).toBe(1);
 });
 
 test('administrator can create a least-privilege user', async ({ page }) => {
